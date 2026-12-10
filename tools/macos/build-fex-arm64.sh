@@ -2,7 +2,7 @@
 # Reproducibly builds the verified `hadron-plus-perf` FEX ARM64EC translator
 # (`libarm64ecfex.dll`) and native ARM64 macOS Unix helpers (`libarm64ecfex.so`,
 # `libwow64fex.so`) from clean upstream FEX + the 5 `hadron/` macOS patches +
-# 14 verified non-codegen `FEX-darwin` patches + MacBox's perf patch.
+# 14 verified non-codegen `FEX-darwin` patches + MacBox's FEX patches.
 #
 # Never touches `build/local/source`, `*.orig`, or `build/hadron-only`.
 set -eu
@@ -112,6 +112,7 @@ FEX_PATCHES=(
     "$PATCH_ROOT/local/bug-fixes/0044-dep-promotion-lifetime.patch"
     "$PATCH_ROOT/local/optimizations/0003-full-cache-serialization.patch"
     "$ROOT/tools/macos/patches-fex/0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch"
+    "$ROOT/tools/macos/patches-fex/0002-fexcore-flush-avx-high-before-side-effects.patch"
 )
 
 # If the last patch is already applied, skip the entire patch loop cleanly

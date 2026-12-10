@@ -96,7 +96,7 @@ tools/macos/build-wine-arm64.sh
 
 What this script does automatically:
 1. Clones upstream Wine (`WINE_ARM64_REF`, default `wine-12.0-rc1`) into `target/wine-arm64-src` (via the space-free symlink `~/Library/Caches/macbox-macos-arm64/target`).
-2. Calls `tools/macos/build-fex-arm64.sh` if FEX is not built yet, which fetches pinned `FEX-darwin` (`0834800`) + clean upstream FEX (`e3b30dda` / `FEX-2611` + 5 submodules), applies the 5 `hadron/` macOS patches + 14 verified non-codegen `local/` patches + `tools/macos/patches-fex/0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch`, and compiles `libarm64ecfex.dll`, `libarm64ecfex.so`, and `libwow64fex.so`.
+2. Calls `tools/macos/build-fex-arm64.sh` if FEX is not built yet, which fetches pinned `FEX-darwin` (`0834800`) + clean upstream FEX (`e3b30dda` / `FEX-2611` + 5 submodules), applies the 5 `hadron/` macOS patches + 14 verified non-codegen `local/` patches + `tools/macos/patches-fex/0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch` + `tools/macos/patches-fex/0002-fexcore-flush-avx-high-before-side-effects.patch`, and compiles `libarm64ecfex.dll`, `libarm64ecfex.so`, and `libwow64fex.so`.
 3. Applies the 6 Wine 12 patches in `tools/macos/patches-wine12/`, configures Wine with `--enable-archs=arm64ec,aarch64,i386 --with-mingw=clang`, builds, and installs into `target/wine-arm64`.
 4. Stages FEX's ARM64EC PE translator and Unix helpers into `target/wine-arm64/lib/wine/aarch64-{windows,unix}/`, embeds your provisioning profile into `wine.app`, and re-signs + verifies `wine.app`.
 
@@ -192,6 +192,9 @@ MACBOX_WINE_ARM64=1 MACBOX_ARM64EC=0 tools/macos/run.sh run --execute /path/to/y
     1. Raises `SharedCodeBuffer` from 16 MiB / 128 MiB to **512 MiB initial / 1024 MiB max** to prevent periodic `ClearCodeCache` rollover storms on large executables, and fixes `dc cvau` in `ExitFunctionLink` (`&Record->HostCode`) for >128 MiB indirect jump thunks.
     2. Short-circuits `BTCpu64NotifyReadFile` when `[Address, Address + Size)` does not intersect executable intervals (avoiding global `ThreadCreationMutex` + exclusive `CodeInvalidationMutex` stalls during streaming I/O) and skips `ScopedJITWrite` on empty invalidation ranges.
     3. Re-checks `LookupCache->FindBlock` after `DiskCache::Lookup` hits before `LoadCachedCode` to avoid duplicate allocations on concurrent thread races.
+  - Plus `0002-fexcore-flush-avx-high-before-side-effects.patch`:
+    - On non-SVE ARM64 hosts (Apple Silicon), FEX stores `YMM0..15` upper 128-bit lanes (`AVXHigh0..15`), `DF`, and `MM0..7` in `CPUState` memory via `RegCache`, while `Core.cpp` only flushed SRA registers (`FlushRegisterCache(true)`) before `_GuestOpcode`. Any `PAGE_READONLY` write-watch fault mid-block reconstructed stale/zero `avx_high[0..15]` and reloaded them on `EXCEPTION_CONTINUE_EXECUTION`, silently corrupting live `YMM` registers (including 256-bit stores/masked stores and scalar faults inside AVX loops).
+    - Adds `OpDispatchBuilder::FlushContextWrittenForFault()` before `_GuestOpcode` on instructions that can have side effects (flushing dirty `AVXHigh`/`DF`/`MM` slots to `CPUState` while keeping `RegCache.Cached` warm for in-block reads) and bumps `DiskCache::FormatVersion` (`44 -> 4401`) so pre-fix cached JIT blocks are automatically pruned.
 
 ---
 

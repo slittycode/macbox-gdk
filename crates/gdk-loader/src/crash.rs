@@ -1404,6 +1404,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_arch = "arm64ec",
+        ignore = "self-stack helpers are compiled as ARM64EC rather than x86-64"
+    )]
     fn unwinds_like_the_system_walk() {
         // Asking the system's own walk whether the stack looks right is not
         // reliable: on Windows 10 x64 debug builds `RtlCaptureStackBackTrace`
