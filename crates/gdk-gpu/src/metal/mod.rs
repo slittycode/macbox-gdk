@@ -390,10 +390,14 @@ impl Metal {
     }
 
     /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
-    /// latched button state (`LMB=bit0, RMB=bit1`), returning `None` until the
-    /// Metal window's mouse monitor is installed.
-    pub(crate) fn poll_mouse(&self) -> Option<(f64, f64, f64, u32, bool)> {
-        let mut a = bridge::PollMouseArgs::default();
+    /// latched button state (`LMB=bit0, RMB=bit1, MMB=bit2, X1=bit3,
+    /// X2=bit4`), returning `None` until the Metal window's mouse monitor is
+    /// installed. Hands the bridge `hud_tag` for the FPS HUD.
+    pub(crate) fn poll_mouse(&self, hud_tag: u64) -> Option<(f64, f64, f64, u32, bool)> {
+        let mut a = bridge::PollMouseArgs {
+            hud_tag,
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::PollMouse, &mut a) };
         (a.ok != 0).then_some((a.dx, a.dy, a.scroll_y, a.buttons as u32, a.captured != 0))

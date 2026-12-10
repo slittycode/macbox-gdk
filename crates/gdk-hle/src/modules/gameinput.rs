@@ -1579,7 +1579,7 @@ mod host {
             }
             // Prefer native macOS AppKit relative mouse deltas + click-to-capture
             // + scroll wheel via the Metal bridge when active.
-            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse() {
+            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse(0) {
                 if !captured {
                     self.wheel = 0;
                     self.last_wheel = 0;

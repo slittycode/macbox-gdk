@@ -180,6 +180,9 @@ static _Atomic u64 archive_hits, archive_misses;
 static _Atomic int hud_compiles_active;
 static _Atomic u64 hud_last_compile_ns;
 static _Atomic u64 hud_waiting_pipelines;
+// The keyboard layer the HUD shows (`poll_mouse`): up to 8 ASCII bytes,
+// little-endian, 0 for none.
+static _Atomic u64 hud_keymap_tag;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
@@ -1711,6 +1714,17 @@ static void set_mouse_captured_main(int on, const char *reason)
     }
 }
 
+// The `poll_mouse` bit of a middle or side button: MMB bit 2, the back and
+// forward side buttons (X1, X2) bits 3 and 4; any other button counts as MMB.
+static uint32_t other_mouse_bit(NSEvent *event)
+{
+    switch (event.buttonNumber) {
+    case 3: return 8u;
+    case 4: return 16u;
+    default: return 4u;
+    }
+}
+
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed) return;
@@ -1827,7 +1841,7 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeOtherMouseUp) {
             os_unfair_lock_lock(&mouse_lock);
-            mouse_held &= ~4u;
+            mouse_held &= ~other_mouse_bit(event);
             os_unfair_lock_unlock(&mouse_lock);
             return event;
         }
@@ -1859,9 +1873,10 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeOtherMouseDown) {
             if (captured) {
+                uint32_t bit = other_mouse_bit(event);
                 os_unfair_lock_lock(&mouse_lock);
-                mouse_held |= 4u;
-                mouse_pressed |= 4u;
+                mouse_held |= bit;
+                mouse_pressed |= bit;
                 os_unfair_lock_unlock(&mouse_lock);
             }
             return event;
@@ -1971,7 +1986,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint count0, fps_chars, count1, count2;\n"
     "    uchar chars[96];\n"
     "};\n"
-    "constant uchar kHudGlyphs[38][7] = {\n"
+    "constant uchar kHudGlyphs[53][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -2010,6 +2025,21 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x04,0x04,0x0E,0x04,0x04,0x05,0x02},\n" // 35: t
     "    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F},\n" // 36: u
     "    {0x00,0x00,0x16,0x19,0x10,0x10,0x10},\n" // 37: r
+    "    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F},\n" // 38: a
+    "    {0x10,0x10,0x16,0x19,0x11,0x11,0x1E},\n" // 39: b
+    "    {0x00,0x00,0x0E,0x10,0x10,0x11,0x0E},\n" // 40: c
+    "    {0x01,0x01,0x0D,0x13,0x11,0x11,0x0F},\n" // 41: d
+    "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 42: f
+    "    {0x10,0x10,0x16,0x19,0x11,0x11,0x11},\n" // 43: h
+    "    {0x02,0x00,0x06,0x02,0x02,0x12,0x0C},\n" // 44: j
+    "    {0x10,0x10,0x12,0x14,0x18,0x14,0x12},\n" // 45: k
+    "    {0x00,0x00,0x0D,0x13,0x0F,0x01,0x01},\n" // 46: q
+    "    {0x00,0x00,0x11,0x11,0x11,0x0A,0x04},\n" // 47: v
+    "    {0x00,0x00,0x11,0x11,0x15,0x15,0x0A},\n" // 48: w
+    "    {0x00,0x00,0x11,0x11,0x0F,0x01,0x0E},\n" // 49: y
+    "    {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F},\n" // 50: z
+    "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 51: K
+    "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 52: B
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -2027,7 +2057,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 38u) return false;\n"
+    "    if (g >= 53u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -2116,7 +2146,25 @@ static uint8_t hud_char_code(char ch)
     case 't': return 35;
     case 'u': return 36;
     case 'r': return 37;
-    default:  return 11;
+    case 'a': return 38;
+    case 'b': return 39;
+    case 'c': return 40;
+    case 'd': return 41;
+    case 'f': return 42;
+    case 'h': return 43;
+    case 'j': return 44;
+    case 'k': return 45;
+    case 'q': return 46;
+    case 'v': return 47;
+    case 'w': return 48;
+    case 'y': return 49;
+    case 'z': return 50;
+    case 'K': return 51;
+    case 'B': return 52;
+    default:
+        // Capitals without a glyph of their own show as small letters.
+        if (ch >= 'A' && ch <= 'Z') return hud_char_code((char)(ch - 'A' + 'a'));
+        return 11;
     }
 }
 
@@ -2244,13 +2292,22 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int compiling = (waiting > 0)
         || (atomic_load(&hud_compiles_active) > 0)
         || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
+    // The third row: shader compiles, then the keyboard layer (`KB <name>`).
+    u64 tag = atomic_load(&hud_keymap_tag);
+    char layer[9] = {0};
+    for (int i = 0; i < 8; i++) layer[i] = (char)((tag >> (8 * i)) & 0xFF);
     uint32_t len2 = 0;
-    if (compiling) {
-        char row2[32];
-        if (waiting > 0) {
-            snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
-        } else {
-            snprintf(row2, sizeof(row2), "Compiling");
+    if (compiling || layer[0]) {
+        char row2[33];
+        int n = 0;
+        if (compiling && waiting > 0) {
+            n = snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
+        } else if (compiling) {
+            n = snprintf(row2, sizeof(row2), "Compiling");
+        }
+        if (n < 0) n = 0;
+        if (layer[0] && n < (int)sizeof(row2)) {
+            snprintf(row2 + n, sizeof(row2) - (size_t)n, "%sKB %s", n ? " | " : "", layer);
         }
         len2 = (uint32_t)strlen(row2);
         if (len2 > 32) len2 = 32;

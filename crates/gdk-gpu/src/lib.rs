@@ -255,10 +255,12 @@ pub fn metal_physical_reserved(base: usize, len: usize) {
 }
 
 /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
-/// latched button state (`LMB=bit0, RMB=bit1`) when running on the Metal backend.
+/// latched button state (`LMB=bit0, RMB=bit1, MMB=bit2, X1=bit3, X2=bit4`)
+/// when running on the Metal backend. `hud_tag` (up to 8 ASCII bytes,
+/// little-endian; 0 for none) is the keyboard layer the FPS HUD shows.
 #[cfg(windows)]
-pub fn metal_poll_mouse() -> Option<(f64, f64, f64, u32, bool)> {
-    metal::metal()?.poll_mouse()
+pub fn metal_poll_mouse(hud_tag: u64) -> Option<(f64, f64, f64, u32, bool)> {
+    metal::metal()?.poll_mouse(hud_tag)
 }
 
 /// Polls a native macOS GameController.framework gamepad (DualShock 4,
