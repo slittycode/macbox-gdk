@@ -200,25 +200,9 @@ d WINEMSYNC 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 
-# Reclaim orphaned Apple Metal binary-archiver temp directories (macOS can leave
-# multi-gigabyte `gpuarchiver-*` folders behind after failed/interrupted
-# `MTLBinaryArchive` saves) and stale MacBox archive temp/old-variant files.
-if [ "${MACBOX_SKIP_CACHE_PRUNE:-0}" != 1 ]; then
-    _darwin_cache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)
-    if [ -n "$_darwin_cache" ] && [ -d "$_darwin_cache" ]; then
-        for _ga_dir in \
-            "$_darwin_cache/com.codeweavers.CrossOver.wineloader/com.apple.gpuarchiver" \
-            "$_darwin_cache/com.apple.gpuarchiver"; do
-            [ -d "$_ga_dir" ] && find "$_ga_dir" -mindepth 1 -maxdepth 1 -name 'gpuarchiver-*' -mmin +1 -exec rm -rf {} + 2>/dev/null || true
-        done
-    fi
-    _mcache="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
-    if [ -d "$_mcache" ]; then
-        find "$_mcache" -maxdepth 2 -name '*.tmp.*' -mmin +10 -delete 2>/dev/null || true
-        # Keep the newest metal-cache-v2-* variant; prune older unused variants after 7 days.
-        find "$_mcache" -mindepth 1 -maxdepth 1 -type d -name 'metal-cache-v2-*' -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-    fi
-fi
+# Age alone does not establish that archive files are unused. Pruning shared
+# caches is opt-in and should only be requested while other users are stopped.
+sh tools/macos/prune-cache.sh
 
 # Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths.
 pass_raw=0
