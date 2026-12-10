@@ -93,8 +93,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_AUDIO_DIAG=1` | Log, every 2.5 s, the audio mixer rate (`XApuGetResultCount` calls per second), Opus and DSP timings, and whether audio threads were promoted |
 | `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
+| `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor; on the `legacy`/`pc` keymaps `LMB` = RT, `RMB` = LT, `MMB` = RS, `Scroll` = LB/RB, a layered keymap binds them itself; `F8` / `Option`+`Esc` releases; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
+| `MACBOX_KEYMAP=legacy\|pc\|<file.toml>` | Keyboard/mouse layout of the stand-in gamepad (`tools/macos/run.sh` defaults to `pc`; see [Controllers & Keyboard/Mouse](#controllers--keyboardmouse)) |
+| `MACBOX_STEER_RAMP=0` | The keys' left-stick X (`A`/`D`) jumps to full deflection instead of easing in over ~110 ms (`pc` table, and layers with `steer_ramp = true`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
@@ -105,12 +107,29 @@ Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers
 
 A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.
 
-When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
-- **Left stick:** `W` / `A` / `S` / `D`
-- **Right stick (camera/aim):** Click inside the game window to capture & hide the cursor for native relative mouse-look (`Esc`, `F8`, or losing focus releases), or `I` / `J` / `K` / `L`
-- **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)
-- **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
-- **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
+When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad. Click inside the game window to capture & hide the cursor for native relative mouse-look on the right stick (`F8`, `Option`+`Esc`, or losing focus releases it). `MACBOX_KEYMAP` (`./macbox.sh run --keymap <pc|legacy|file>`) picks the layout:
+
+- **`legacy`** (unset): `W`/`A`/`S`/`D` left stick, `I`/`J`/`K`/`L` right stick, `Right Click`/`Z` LT, `Left Click`/`C` RT, `Scroll Up`/`Q` LB, `Scroll Down`/`E` RB, `Space`/`Enter` A, `Esc`/`Backspace` B, `X` X, `Y` Y, `F`/`H` LS/RS, `Tab` Menu, `V` View, arrows D-pad.
+- **`pc`** (default in `tools/macos/run.sh`): one flat table. `WASD` left stick (`Left Alt` scales it down), `Shift`/`Enter` A, `Space` X, `F` Y, `R`/`Backspace` B, `Tab` LB, `Q`/`E` RB, `Left Ctrl`/`C` LS, `Z`/`Middle Click` RS, `V` View, `Esc`/`P` Menu, arrows D-pad, `Left Click` RT, `Right Click` LT, scroll LB/RB.
+- **a file** (`MACBOX_KEYMAP=/path/to/keys.toml`): your own layers (below). [`docs/keymaps/example.toml`](keymaps/example.toml) documents the format with two generic layers; copy it and edit. A file that does not load (missing, a TOML error, an unknown key or target) is named in a warning in the log, and the `pc` table takes its place.
+
+### Layered keymaps
+
+A keymap file has layers (`[layers.<name>]`), each binding keys, mouse buttons (`LMB`, `RMB`, `MMB`, `Mouse4`, `Mouse5`) and the wheel (`WheelUp`, `WheelDown`) to pad buttons (`A B X Y LB RB LS RS View Menu DUp DDown DLeft DRight`), triggers (`LT`, `RT`, analog with `value`), stick directions (`LX+ LX- LY+ LY- RX+ RX- RY+ RY-`, with `value` as the deflection) or a stick scale (`LScale`, `RScale`: a key that scales the keys' stick deflection down while held). `[common]` bindings belong to every layer that does not bind the key itself; `Key = "none"` unbinds one. Per layer, `mouse_look` (default `true`) routes the mouse to the right stick and `steer_ramp` (default `false`) eases the keys' left-stick X in over ~110 ms.
+
+A binding holds its target while the key is down (`mode = "hold"`), or:
+
+- `mode = "tap"`: one press of `tap_ms` (default 80) when the key goes down, for toggles;
+- `mode = "tap_then_hold"`: a tap, then, from `delay_ms` (default 250) after the press, down again for as long as the key is held, so one held key gives a short press followed by a held one;
+- `mode = "repeat"`: a tap every `every_ms` (default 150) while the key is held, for a button that wants repeated presses.
+
+Taps reach the title through the input latch (`MACBOX_INPUT_LATCH`, on in `tools/macos/run.sh`) even when it reads the pad less often than MacBox polls it (8 ms).
+
+Keys switch layers with `layer = "toggle"` or `layer = "<name>"`. A key that only switches does so when pressed; a key that also presses a button switches after its release, and only when it was held at most `max_ms` (default 1000; `0` for any length), so a long hold does not switch. The title may not act on that button every time, so keep a plain toggle key and keys that force each layer for resyncing.
+
+Defaults do not depend on layer names: the first layer in the file is active when a title starts unless `start` names another, and a toggle key flips between the first two layers in the file unless `toggle = ["<a>", "<b>"]` names the pair. Layer names are up to 16 letters, digits, `_` and `-`. Every switch logs a `keymap layer` line, and the FPS HUD shows the active layer (`KB <name>`, first 8 characters) while the mouse pad is on (`MACBOX_MOUSE_PAD`).
+
+On a Mac keyboard the function keys may need `fn` (`F1`, `F2`, `F8`), and `Left Alt` is `Option`. `Caps Lock` is a poor switch key on macOS, where it acts as a lock rather than a key.
 
 ## Running Tests Under Wine
 
