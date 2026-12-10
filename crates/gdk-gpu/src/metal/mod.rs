@@ -81,6 +81,12 @@ pub(crate) fn shutdown() {
     }
 }
 
+/// The Metal backend if it has already been initialized, without triggering
+/// lazy initialization (useful during shutdown or status reporting).
+pub(crate) fn metal_if_loaded() -> Option<&'static Metal> {
+    METAL.get().and_then(Option::as_ref)
+}
+
 /// Words the library writes: the last serial the GPU finished, and how many
 /// command buffers ended in an error.
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
@@ -131,7 +137,8 @@ fn make() -> Result<Metal, String> {
         cache,
         name: [0; 64],
         err: [0; 128],
-        archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0")),
+        archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0"))
+            | (u64::from(std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")) << 1),
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };

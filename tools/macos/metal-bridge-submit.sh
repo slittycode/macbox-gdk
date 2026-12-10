@@ -3285,6 +3285,9 @@ static NTSTATUS archive_stats(void *p)
             }
         });
     }
+    if (a->flush && prebuild_mode()) {
+        prebuild_flush_all_slots();
+    }
     a->enabled = archive_write_enabled();
     a->hits = atomic_load(&archive_hits);
     a->misses = atomic_load(&archive_misses);

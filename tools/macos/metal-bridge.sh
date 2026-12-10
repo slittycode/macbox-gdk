@@ -156,19 +156,20 @@ static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
-// `read_archives` is loaded once at init and never mutated, so all pipeline worker
-// threads look up cached binaries lock-free in parallel. Cache misses compile and
-// return immediately, then record asynchronously into a small <=32 MiB delta shard
-// on a background serial queue (never blocking lookups or stalling on huge saves).
+// `read_archives_by_kind` is loaded once at init and never mutated, so all pipeline
+// worker threads look up cached binaries lock-free in parallel (only searching shards
+// of their own pipeline kind). Cache misses compile and return immediately, then record
+// asynchronously into a small <=32 MiB delta shard on a background serial queue (or, in
+// `MACBOX_PREBUILD=1` mode, directly into an 8-slot per-kind parallel builder pool).
 static NSString *ir_cache_dir;
 static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
-static NSArray<id<MTLBinaryArchive>> *read_archives;
-// Separate binary archive write streams for vertex render (0), compute (1),
+// Separate binary archive streams for vertex render (0), compute (1),
 // mesh+fragment (2), and object+mesh+fragment geometry emulation (3) so Apple's
 // gpuarchiver never mixes mismatched pipeline stage layouts in one shard.
 enum { ARCHIVE_KIND_RENDER = 0, ARCHIVE_KIND_COMPUTE = 1, ARCHIVE_KIND_MESH = 2, ARCHIVE_KIND_GEOM = 3, ARCHIVE_KINDS = 4 };
+static NSArray<id<MTLBinaryArchive>> *read_archives_by_kind[ARCHIVE_KINDS];
 static NSString *write_archive_path[ARCHIVE_KINDS];
 static id<MTLBinaryArchive> write_archive[ARCHIVE_KINDS];
 static int write_archive_loaded[ARCHIVE_KINDS];
@@ -189,10 +190,39 @@ typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
 static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
 static _Atomic int archive_kind_off[ARCHIVE_KINDS];
 static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
+// Parallel per-kind archive builders used during offline prebuild (`MACBOX_PREBUILD=1`)
+// so worker threads compile directly into independent shards without funneling
+// through a single serial queue.
+#define PREBUILD_SLOTS 8
+#define PREBUILD_SHARD_PIPELINES 200
+struct prebuild_slot {
+    pthread_mutex_t lock;
+    id<MTLBinaryArchive> archive;
+    NSMutableArray<archive_add_block> *unsaved;
+    int count;
+};
+static struct prebuild_slot prebuild_slots[ARCHIVE_KINDS][PREBUILD_SLOTS];
+static _Atomic int prebuild_next_shard_idx[ARCHIVE_KINDS];
+static _Atomic uint32_t prebuild_rr[ARCHIVE_KINDS];
+static int prebuild_slots_inited;
+static int prebuild_init_flag;
 static int gpu_family;
 
+static int prebuild_mode(void)
+{
+    if (prebuild_init_flag) return 1;
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char *e = getenv("MACBOX_PREBUILD");
+        env_on = (e && strcmp(e, "1") == 0);
+    }
+    return env_on;
+}
+
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
-static const int ARCHIVE_MAX_SHARDS = 63;
+// Up to 1000 shards per kind; `%02d` keeps `00..99` identical to existing
+// shard names and extends cleanly to `100..999` for full-title prebuilds.
+static const int ARCHIVE_MAX_SHARDS = 999;
 
 static NSString *archive_shard_path(int kind, int idx)
 {
@@ -282,16 +312,22 @@ static void init_cache(const char *raw, BOOL archive_write)
         archive_root = nil;
         return;
     }
-    dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+    dispatch_qos_class_t qos = prebuild_mode() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_BACKGROUND;
+    dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);
     if (archive_write) archive_save_queue = dispatch_queue_create("macbox.metal.archive_save", qa);
-    NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
         int last_existing = -1;
         u64 last_size = 0;
+        int missing = 0;
         for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
             NSString *p = archive_shard_path(kind, idx);
             u64 sz = file_size_bytes(p);
-            if (!sz) continue;
+            if (!sz) {
+                if (++missing >= 16) break;
+                continue;
+            }
+            missing = 0;
             MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
             bd.url = [NSURL fileURLWithPath:p];
             err = nil;
@@ -306,6 +342,7 @@ static void init_cache(const char *raw, BOOL archive_write)
                         p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
             }
         }
+        read_archives_by_kind[kind] = [loaded copy];
         if (last_existing < 0) {
             write_shard_idx[kind] = 0;
         } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
@@ -316,8 +353,12 @@ static void init_cache(const char *raw, BOOL archive_write)
             write_shard_idx[kind] = ARCHIVE_MAX_SHARDS;
         }
         write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        atomic_store(&prebuild_next_shard_idx[kind], last_existing < 0 ? 0 : last_existing + 1);
+        for (int s = 0; s < PREBUILD_SLOTS; s++) {
+            pthread_mutex_init(&prebuild_slots[kind][s].lock, NULL);
+        }
     }
-    read_archives = [loaded copy];
+    prebuild_slots_inited = 1;
 }
 
 static void ensure_write_archive_on_queue(int kind)
@@ -1459,7 +1500,8 @@ static NTSTATUS init(void *p)
                     if (residency_rt) [queue addResidencySet:residency_rt];
                 }
             }
-            init_cache(a->cache, a->archive_write != 0);
+            prebuild_init_flag = (a->archive_write & 2) != 0;
+            init_cache(a->cache, (a->archive_write & 1) != 0);
             os_health_init();
             mfx_fg_init();
         }
@@ -4562,11 +4604,11 @@ static void on_big_stack(void (^body)(void))
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
-static int use_binary_archive(void)
+static int use_binary_archive(int kind)
 {
     static int on = -1;
     if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && read_archives.count > 0;
+    return on && kind >= 0 && kind < ARCHIVE_KINDS && read_archives_by_kind[kind].count > 0;
 }
 
 // The blit option that moves a combined depth-stencil texture's depth plane
@@ -4638,6 +4680,176 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
     atomic_fetch_sub(&hud_compiles_active, 1);
     if (out_error) *out_error = err;
     return obj;
+}
+
+static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, BOOL (^build)(NSError **))
+{
+    atomic_fetch_add(&hud_compiles_active, 1);
+    dispatch_semaphore_t sem = compiler_xpc_sem();
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    NSError *err = nil;
+    BOOL ok = build(&err);
+    dispatch_semaphore_signal(sem);
+    if (!ok && is_transient_compiler_error(err)) {
+        pthread_mutex_lock(&compiler_retry_lock);
+        for (int retry = 0; !ok && retry < 2 && is_transient_compiler_error(err); retry++) {
+            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s archive add (%d/2)\n", kind_name, retry + 1);
+            usleep((useconds_t)(100000u << retry));
+            err = nil;
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            ok = build(&err);
+            dispatch_semaphore_signal(sem);
+        }
+        pthread_mutex_unlock(&compiler_retry_lock);
+    }
+    atomic_store(&hud_last_compile_ns, now_ns());
+    atomic_fetch_sub(&hud_compiles_active, 1);
+    if (out_error) *out_error = err;
+    return ok;
+}
+
+static void prebuild_serialize_detached(int kind, id<MTLBinaryArchive> archive, NSMutableArray<archive_add_block> *unsaved, int count)
+{
+    if (!archive || count <= 0) return;
+    @autoreleasepool {
+        int idx = atomic_fetch_add(&prebuild_next_shard_idx[kind], 1);
+        if (idx > ARCHIVE_MAX_SHARDS) {
+            atomic_fetch_add(&archive_dropped, (u64)count);
+            return;
+        }
+        NSString *path = archive_shard_path(kind, idx);
+        NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
+        if (!external_cache_path(tmp) || !external_cache_path(path)) {
+            archive_warn(&archive_save_failures, "prebuild save", path, "path inside the source tree");
+            return;
+        }
+        NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
+        NSError *err = nil;
+        BOOL serialized = [archive serializeToURL:tmp_url error:&err];
+        if (!serialized && is_transient_compiler_error(err)) {
+            unlink(tmp.UTF8String);
+            usleep(200000);
+            err = nil;
+            serialized = [archive serializeToURL:tmp_url error:&err];
+        }
+        if (!serialized) {
+            unlink(tmp.UTF8String);
+            NSString *probe = [tmp stringByAppendingString:@".probe"];
+            NSURL *probe_url = [NSURL fileURLWithPath:probe];
+            NSMutableArray<archive_add_block> *good = [NSMutableArray new];
+            NSMutableArray<archive_add_block> *dropped = [NSMutableArray new];
+            int transient = 0;
+            archive_sort(kind, unsaved ?: @[], good, dropped, probe_url, &transient);
+            unlink(probe.UTF8String);
+            atomic_fetch_add(&archive_dropped, dropped.count);
+            if (!good.count) {
+                if (transient) {
+                    archive_warn(&archive_save_failures, "prebuild repack transient", path, err.localizedDescription.UTF8String);
+                }
+                return;
+            }
+            err = nil;
+            id<MTLBinaryArchive> clean = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            if (!clean) {
+                archive_warn(&archive_save_failures, "prebuild repack creation", path, err.localizedDescription.UTF8String);
+                return;
+            }
+            for (archive_add_block add in good) add(clean, path);
+            err = nil;
+            if (![clean serializeToURL:tmp_url error:&err]) {
+                archive_warn(&archive_save_failures, "prebuild repack serialization", path, err.localizedDescription.UTF8String);
+                unlink(tmp.UTF8String);
+                return;
+            }
+        }
+        if (rename(tmp.UTF8String, path.UTF8String) != 0) {
+            archive_warn(&archive_rename_failures, "prebuild rename", path, strerror(errno));
+            unlink(tmp.UTF8String);
+            return;
+        }
+        atomic_fetch_add(&archive_shards_written, 1);
+    }
+}
+
+static BOOL prebuild_archive_add(int kind, const char *kind_name,
+                                 BOOL (^add_fn)(id<MTLBinaryArchive>, NSError **), NSError **out_error)
+{
+    if (!prebuild_slots_inited) return NO;
+    uint32_t start = atomic_fetch_add(&prebuild_rr[kind], 1) % PREBUILD_SLOTS;
+    struct prebuild_slot *s = NULL;
+    for (int i = 0; i < PREBUILD_SLOTS; i++) {
+        struct prebuild_slot *cand = &prebuild_slots[kind][(start + (uint32_t)i) % PREBUILD_SLOTS];
+        if (pthread_mutex_trylock(&cand->lock) == 0) {
+            s = cand;
+            break;
+        }
+    }
+    if (!s) {
+        s = &prebuild_slots[kind][start];
+        pthread_mutex_lock(&s->lock);
+    }
+    NSError *err = nil;
+    if (!s->archive) {
+        s->archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+        if (!s->archive) {
+            pthread_mutex_unlock(&s->lock);
+            if (out_error) *out_error = err;
+            return NO;
+        }
+    }
+    BOOL ok = compile_with_retry_bool(kind_name, &err, ^BOOL(NSError **e) {
+        return add_fn(s->archive, e);
+    });
+    if (!ok) {
+        pthread_mutex_unlock(&s->lock);
+        if (out_error) *out_error = err;
+        return NO;
+    }
+    if (!s->unsaved) s->unsaved = [NSMutableArray new];
+    BOOL (^copied_add)(id<MTLBinaryArchive>, NSError **) = [add_fn copy];
+    [s->unsaved addObject:[^(id<MTLBinaryArchive> wa, NSString *wp) {
+        (void)wp;
+        NSError *e = nil;
+        copied_add(wa, &e);
+    } copy]];
+    s->count++;
+    id<MTLBinaryArchive> done_archive = nil;
+    NSMutableArray<archive_add_block> *done_unsaved = nil;
+    int done_count = 0;
+    if (s->count >= PREBUILD_SHARD_PIPELINES) {
+        done_archive = s->archive;
+        done_unsaved = s->unsaved;
+        done_count = s->count;
+        s->archive = nil;
+        s->unsaved = nil;
+        s->count = 0;
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (done_archive) {
+        prebuild_serialize_detached(kind, done_archive, done_unsaved, done_count);
+    }
+    return YES;
+}
+
+static void prebuild_flush_all_slots(void)
+{
+    if (!prebuild_slots_inited) return;
+    for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        for (int i = 0; i < PREBUILD_SLOTS; i++) {
+            struct prebuild_slot *s = &prebuild_slots[kind][i];
+            pthread_mutex_lock(&s->lock);
+            id<MTLBinaryArchive> done_archive = s->archive;
+            NSMutableArray<archive_add_block> *done_unsaved = s->unsaved;
+            int done_count = s->count;
+            s->archive = nil;
+            s->unsaved = nil;
+            s->count = 0;
+            pthread_mutex_unlock(&s->lock);
+            if (done_archive && done_count > 0) {
+                prebuild_serialize_detached(kind, done_archive, done_unsaved, done_count);
+            }
+        }
+    }
 }
 
 static NTSTATUS make_pipeline(void *p)
@@ -4718,15 +4930,28 @@ static NTSTATUS make_pipeline(void *p)
             cd.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;
             if ((cthreads & 31) == 0) cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         }
-        if (use_binary_archive()) {
-            cd.binaryArchives = read_archives;
+        if (use_binary_archive(ARCHIVE_KIND_COMPUTE)) {
+            cd.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_COMPUTE];
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
         }
         if (pipeline) {
             atomic_fetch_add(&archive_hits, 1);
         } else {
-            if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+            if (use_binary_archive(ARCHIVE_KIND_COMPUTE)) atomic_fetch_add(&archive_misses, 1);
             cd.binaryArchives = nil;
+            if (prebuild_mode() && archive_write_enabled()) {
+                if (!prebuild_archive_add(ARCHIVE_KIND_COMPUTE, "compute",
+                    ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                        return [wa addComputePipelineFunctionsWithDescriptor:cd error:e];
+                    }, &error)) {
+                    SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                    return 0;
+                }
+                a->build_us = (now_ns() - t) / 1000;
+                a->handle = 0;
+                a->ok = 1;
+                return 0;
+            }
             pipeline = compile_with_retry("compute", &error, ^id(NSError **e) {
                 return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:e];
             });
@@ -4904,24 +5129,37 @@ static NTSTATUS make_graphics(void *p)
                     }
                     d.vertexDescriptor = v;
                 }
-                if (use_binary_archive()) {
-                    d.binaryArchives = read_archives;
+                if (use_binary_archive(ARCHIVE_KIND_RENDER)) {
+                    d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                 }
                 if (pipeline) {
                     atomic_fetch_add(&archive_hits, 1);
                 } else {
-                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    if (use_binary_archive(ARCHIVE_KIND_RENDER)) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
-                    pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
-                        return [device newRenderPipelineStateWithDescriptor:d error:e];
-                    });
                     // Depth-only / zero-color / write-masked-out render pipelines (fragment == nil,
                     // no color targets, or all color write masks 0) trigger Apple gpuarchiver
                     // serialization failures ("expecting 'fragment' stage") and poison the shard;
                     // they compile fast on demand.
                     int has_color = 0;
                     for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                    if (prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                        if (!prebuild_archive_add(ARCHIVE_KIND_RENDER, "render",
+                            ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                return [wa addRenderPipelineFunctionsWithDescriptor:d error:e];
+                            }, &error)) {
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        a->build_us = (now_ns() - t) / 1000;
+                        a->handle = 0;
+                        a->ok = 1;
+                        return 0;
+                    }
+                    pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
+                        return [device newRenderPipelineStateWithDescriptor:d error:e];
+                    });
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
@@ -4945,20 +5183,33 @@ static NTSTATUS make_graphics(void *p)
                     d.maxTotalThreadsPerMeshThreadgroup = threads;
                     if ((threads & 31) == 0) d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
                 }
-                if (use_binary_archive()) {
-                    d.binaryArchives = read_archives;
+                if (use_binary_archive(ARCHIVE_KIND_MESH)) {
+                    d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_MESH];
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                 }
                 if (pipeline) {
                     atomic_fetch_add(&archive_hits, 1);
                 } else {
-                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    if (use_binary_archive(ARCHIVE_KIND_MESH)) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                    if (prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                        if (!prebuild_archive_add(ARCHIVE_KIND_MESH, "mesh",
+                            ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:e];
+                            }, &error)) {
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        a->build_us = (now_ns() - t) / 1000;
+                        a->handle = 0;
+                        a->ok = 1;
+                        return 0;
+                    }
                     pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    int has_color = 0;
-                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
@@ -4983,20 +5234,33 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (use_binary_archive()) {
-                    d.binaryArchives = read_archives;
+                if (use_binary_archive(ARCHIVE_KIND_GEOM)) {
+                    d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_GEOM];
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                 }
                 if (pipeline) {
                     atomic_fetch_add(&archive_hits, 1);
                 } else {
-                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    if (use_binary_archive(ARCHIVE_KIND_GEOM)) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                    if (prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                        if (!prebuild_archive_add(ARCHIVE_KIND_GEOM, "geom",
+                            ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:e];
+                            }, &error)) {
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        a->build_us = (now_ns() - t) / 1000;
+                        a->handle = 0;
+                        a->ok = 1;
+                        return 0;
+                    }
                     pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    int has_color = 0;
-                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
