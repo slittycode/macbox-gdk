@@ -1,0 +1,110 @@
+# MacBox keymap example (`MACBOX_KEYMAP=docs/keymaps/example.toml`).
+#
+# Keyboard and mouse drive the stand-in gamepad through layers. This file
+# only shows the format: two layers, `default` and `alt`, with generic
+# bindings. Copy it, give the layers your own names and bindings, and start
+# with `MACBOX_KEYMAP=/path/to/file.toml` (or
+# `./macbox.sh run --keymap <file>`).
+#
+# Format
+#   start  = layer active when the title starts (default: the first layer
+#            in the file)
+#   toggle = the two layers a `layer = "toggle"` key flips between
+#            (default: the first two layers in the file)
+#   tap_ms = length of a tap in ms (default 80)
+#   [common]           bindings every layer has unless it binds the key itself
+#   [layers.<name>]    mouse_look = true|false (mouse moves the right stick;
+#                      default true)
+#                      steer_ramp = true|false (the keys' left-stick X eases
+#                      in over ~110 ms; default false; MACBOX_STEER_RAMP=0
+#                      turns it off everywhere)
+#   [layers.<name>.bind]
+# Layer names: up to 16 letters, digits, `_` and `-`; the FPS HUD shows the
+# first 8 characters.
+#
+# A binding is `Key = "Target"`, `Key = ["Target", ...]`, `Key = "none"`
+# (unbinds a common key in one layer), or a table:
+#   to       = target or list of targets
+#   value    = 0..1: trigger depth, stick deflection, or stick scale (1)
+#   mode     = "hold" (default): down while the key is down
+#              "tap": one press of tap_ms when the key goes down
+#              "tap_then_hold": a tap, then from delay_ms after the press
+#                               down again for as long as the key is held
+#              "repeat": a tap every every_ms while the key is held
+#   tap_ms, delay_ms (250), every_ms (150)
+#   layer    = "toggle" or a layer name: switch layers
+#   when     = "press" or "release"; default: press for a key that only
+#              switches, release for a key that also presses something
+#   max_ms   = with "release": only when held at most this long (1000;
+#              0 = any length), so holding the key does not switch
+#
+# Targets: A B X Y LB RB LS RS View Menu DUp DDown DLeft DRight,
+#   LT RT (analog, `value`), LX+ LX- LY+ LY- RX+ RX- RY+ RY- (stick
+#   directions, `value`), LScale RScale (scale the keys' stick deflection).
+# Keys: A-Z, 0-9, F1-F24, Space Enter Esc Tab Backspace CapsLock, LShift
+#   RShift LCtrl RCtrl LAlt RAlt (Option) LCmd RCmd, Up Down Left Right,
+#   Insert Delete Home End PageUp PageDown, Num0-Num9 NumAdd NumSub NumMul
+#   NumDiv NumDot, Minus Equals LBracket RBracket Semicolon Quote Backquote
+#   Comma Period Slash Backslash, 0x.. (a Windows virtual key), and the
+#   mouse: LMB RMB MMB Mouse4 Mouse5 WheelUp WheelDown (the wheel only
+#   holds: one notch, one press). Mouse buttons count while the mouse is
+#   captured (click the window; F8 or Option+Esc releases it).
+#
+# The FPS HUD shows the active layer (`KB default`); the log says
+# `keymap layer` on every switch.
+
+start = "default"
+toggle = ["default", "alt"]
+tap_ms = 80
+
+[common]
+Tab = { layer = "toggle" }                   # flip between the two layers
+F1 = { layer = "default" }                   # force a layer
+F2 = { layer = "alt" }
+R = { to = "Y", layer = "toggle", max_ms = 1000 } # press Y; a short press also flips
+Esc = "Menu"
+Backspace = "View"
+Enter = "A"
+Up = "DUp"
+Down = "DDown"
+Left = "DLeft"
+Right = "DRight"
+I = "RY+"                                    # right stick from keys
+K = "RY-"
+J = "RX-"
+L = "RX+"
+
+[layers.default]
+mouse_look = true
+
+[layers.default.bind]
+W = "LY+"
+S = "LY-"
+A = "LX-"
+D = "LX+"
+LAlt = { to = "LScale", value = 0.5 }        # half stick deflection while held
+Space = "A"
+E = "X"
+Q = "B"
+LShift = { to = "LS", mode = "tap_then_hold", delay_ms = 250 }
+LCtrl = { to = "B", mode = "tap" }
+Z = { to = "DDown", mode = "repeat", every_ms = 150 }
+LMB = "RT"
+RMB = { to = "LT", value = 0.5 }             # half trigger depth
+MMB = "RS"
+Mouse4 = "LB"
+Mouse5 = "RB"
+WheelUp = "DUp"
+WheelDown = "DDown"
+
+[layers.alt]
+mouse_look = false
+steer_ramp = true
+
+[layers.alt.bind]
+W = "RT"
+S = "LT"
+A = "LX-"
+D = "LX+"
+Space = "B"
+Up = "none"                                  # unbinds the common key here
