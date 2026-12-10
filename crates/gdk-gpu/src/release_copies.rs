@@ -246,6 +246,15 @@ mod imp {
 
         /// macOS's count now; `None` off macOS or where it cannot be read.
         pub(crate) fn memory() -> Option<Memory> {
+            if let Some(m) = crate::metal::metal_if_loaded()
+                && let Some((total, level, compressor, swap)) = m.host_memory()
+            {
+                return Some(Memory {
+                    available: total / 100 * level,
+                    compressor,
+                    swap,
+                });
+            }
             #[cfg(target_arch = "x86_64")]
             {
                 read()
@@ -286,9 +295,13 @@ mod imp {
             })
         }
 
+        #[cfg(target_arch = "x86_64")]
         const CTL_VM: i32 = 2;
+        #[cfg(target_arch = "x86_64")]
         const VM_SWAPUSAGE: i32 = 5;
+        #[cfg(target_arch = "x86_64")]
         const CTL_HW: i32 = 6;
+        #[cfg(target_arch = "x86_64")]
         const HW_MEMSIZE: i32 = 24;
 
         /// The MIB of a sysctl name (`sysctlnametomib`: `{0, 3}`).
@@ -462,7 +475,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn macos_memory_reads_under_rosetta() {
-        if !crate::watch::rosetta() {
+        if !crate::watch::rosetta() && crate::metal::metal_if_loaded().is_none() {
             assert!(host::memory().is_none());
             return;
         }

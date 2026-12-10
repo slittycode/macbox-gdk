@@ -776,7 +776,7 @@ mod patch_tests {
 
     /// Real code with a masked store, run as written and then patched:
     /// both write the same lanes. Needs a CPU (or Rosetta) with AVX2.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
     #[test]
     fn a_patched_store_writes_what_the_store_did() {
         use windows_sys::Win32::System::Memory::*;
@@ -822,7 +822,7 @@ mod patch_tests {
                         let j = jump(site, s.len, at).unwrap();
                         std::ptr::copy_nonoverlapping(j.as_ptr(), site as *mut u8, j.len());
                     }
-                    let f: extern "win64" fn(*mut u32, *const u32, *const u32) =
+                    let f: extern "system" fn(*mut u32, *const u32, *const u32) =
                         std::mem::transmute(page);
                     let mask: [u32; 8] = [
                         0x8000_0000,
@@ -851,7 +851,7 @@ mod patch_tests {
     /// faults on a plain store, a handler makes the page writable, and the
     /// store resumes. The original masked store would hang Rosetta here
     /// , so it is never run this way.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
     #[test]
     fn a_patched_store_resumes_after_a_write_fault() {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -902,7 +902,7 @@ mod patch_tests {
             ) as *mut u32;
             PAGE.store(data as usize, std::sync::atomic::Ordering::Relaxed);
             let handler = AddVectoredExceptionHandler(1, Some(unguard));
-            let f: extern "win64" fn(*mut u32, *const u32, *const u32) = std::mem::transmute(exec);
+            let f: extern "system" fn(*mut u32, *const u32, *const u32) = std::mem::transmute(exec);
             let mask: [u32; 8] = [0, 0x8000_0000, 0, 0, 0, 0, 0, 0x8000_0000];
             let src: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
             f(data, mask.as_ptr(), src.as_ptr());
@@ -919,7 +919,7 @@ mod patch_tests {
     /// instead, a handler makes the page writable, and the store resumes
     /// with every byte written. One of the `mov`s itself crosses the page
     /// boundary.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
     #[test]
     fn a_patched_wide_store_resumes_across_a_page() {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -977,7 +977,7 @@ mod patch_tests {
             VirtualProtect(guarded.cast(), 0x1000, PAGE_READONLY, &mut old);
             PAGE.store(guarded as usize, std::sync::atomic::Ordering::Relaxed);
             let handler = AddVectoredExceptionHandler(1, Some(unguard));
-            let f: extern "win64" fn(*mut u8, *const u32, *const u32) = std::mem::transmute(exec);
+            let f: extern "system" fn(*mut u8, *const u32, *const u32) = std::mem::transmute(exec);
             // The store covers 12 bytes before the boundary and 20 after.
             let dst = guarded.sub(16);
             let src: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -997,7 +997,7 @@ mod patch_tests {
 /// Patched stores against the stores themselves, in every form the patch
 /// takes (: a store the patch redid wrongly would lose or misplace a
 /// write of the title's).
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[cfg(all(test, windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
 mod equivalence_tests {
     use super::*;
     use std::mem::offset_of;
@@ -1520,7 +1520,7 @@ mod equivalence_tests {
                             *low.add(k) = (k * 11 + 1) as u8;
                         }
                     }
-                    let f: extern "win64" fn(*mut Ctx) = std::mem::transmute(page);
+                    let f: extern "system" fn(*mut Ctx) = std::mem::transmute(page);
                     f(ctx);
                     After {
                         gpr: ctx

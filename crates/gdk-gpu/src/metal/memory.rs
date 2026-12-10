@@ -3124,8 +3124,8 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         };
-        if !crate::watch::rosetta() {
-            println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
+        if !crate::watch::wine_darwin() {
+            println!("SKIPPED {name}: requires macOS Wine mach_vm_remap");
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};

@@ -1442,8 +1442,13 @@ mod tests {
         while !stop.load(Relaxed) {
             let mut left = 200_000u64;
             // SAFETY: counts a register down; touches nothing else.
+            #[cfg(target_arch = "x86_64")]
             unsafe {
                 std::arch::asm!("2:", "dec {0}", "jnz 2b", inout(reg) left, options(nomem, nostack))
+            };
+            #[cfg(target_arch = "arm64ec")]
+            unsafe {
+                std::arch::asm!("2:", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) left, options(nomem, nostack))
             };
             n = n.wrapping_add(1 + left);
         }
@@ -2129,10 +2134,17 @@ mod tests {
     fn trap_spot(how: u32) {
         // SAFETY: the handler steps over the trap.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
             if how == 0 {
                 std::arch::asm!("int3");
             } else {
                 std::arch::asm!("ud2");
+            }
+            #[cfg(target_arch = "arm64ec")]
+            if how == 0 {
+                std::arch::asm!("brk #0xf000");
+            } else {
+                std::arch::asm!("udf #0");
             }
         }
     }
@@ -2202,8 +2214,13 @@ mod tests {
                 while !stop.load(Relaxed) {
                     let mut left = loops.max(1);
                     // SAFETY: counts a register down; touches nothing else.
+                    #[cfg(target_arch = "x86_64")]
                     unsafe {
                         std::arch::asm!("2:", "dec {0}", "jnz 2b", inout(reg) left, options(nomem, nostack))
+                    };
+                    #[cfg(target_arch = "arm64ec")]
+                    unsafe {
+                        std::arch::asm!("2:", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) left, options(nomem, nostack))
                     };
                     std::hint::black_box(left);
                     // SAFETY: our pages and traps, handled above.

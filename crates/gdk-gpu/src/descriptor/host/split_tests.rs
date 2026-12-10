@@ -61,15 +61,31 @@ impl Title {
     /// (the tag, the view and its generation) in one store, as the title's
     /// 32-byte stores land them.
     pub(super) fn write(&self, index: u32, record: Option<&[u32; 8]>) {
-        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
         let zeros = [0u32; 8];
-        let from = record.unwrap_or(&zeros).as_ptr().cast::<__m128i>();
-        let to = self.at(index) as *mut __m128i;
-        // SAFETY: 32 bytes of a record of ours and of a slot of `records`;
-        // other threads read the slot as they read the title's heap.
-        unsafe {
-            _mm_storeu_si128(to.add(1), _mm_loadu_si128(from.add(1)));
-            _mm_storeu_si128(to, _mm_loadu_si128(from));
+        let src = record.unwrap_or(&zeros);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+            let from = src.as_ptr().cast::<__m128i>();
+            let to = self.at(index) as *mut __m128i;
+            // SAFETY: 32 bytes of a record of ours and of a slot of `records`;
+            // other threads read the slot as they read the title's heap.
+            unsafe {
+                _mm_storeu_si128(to.add(1), _mm_loadu_si128(from.add(1)));
+                _mm_storeu_si128(to, _mm_loadu_si128(from));
+            }
+        }
+        #[cfg(target_arch = "arm64ec")]
+        {
+            use std::arch::aarch64::{vld1q_u32, vst1q_u32};
+            let from = src.as_ptr();
+            let to = self.at(index) as *mut u32;
+            // SAFETY: 32 bytes of a record of ours and of a slot of `records`;
+            // upper 16B written before lower 16B (tag + view + generation).
+            unsafe {
+                vst1q_u32(to.add(4), vld1q_u32(from.add(4)));
+                vst1q_u32(to, vld1q_u32(from));
+            }
         }
     }
 }

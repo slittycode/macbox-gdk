@@ -239,6 +239,7 @@ pub(super) fn count(class: usize, slot: usize) -> u64 {
 /// A method the recorder does not know how to record: counts the call in
 /// [`COUNTS`] and goes on to the object's own. Any arguments pass as they
 /// are: only the scratch register `rax` is used.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "system" fn noted<const AT: usize>() {
     core::arch::naked_asm!(
@@ -254,8 +255,58 @@ unsafe extern "system" fn noted<const AT: usize>() {
 }
 
 /// [`noted`] for method `SLOT` of a class, `AT` being `class * SLOTS + slot`.
+#[cfg(target_arch = "x86_64")]
 pub(super) fn noted_entry<const AT: usize>() -> usize {
     noted::<AT> as *const () as usize
+}
+
+/// On `arm64ec`, `#[unsafe(naked)]` does not emit the `#`-prefixed EC symbol,
+/// so emit a 28-byte x86-64 trampoline into executable memory instead. Wine's
+/// ARM64EC indirect-call dispatcher treats non-CodeMap pages as x86-64, so
+/// both ARM64EC and x86-64 callers pass all arguments through untouched.
+#[cfg(target_arch = "arm64ec")]
+pub(super) fn noted_entry<const AT: usize>() -> usize {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+
+    const STRIDE: usize = 32;
+    const TOTAL: usize = CLASSES * SLOTS;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let size = TOTAL * STRIDE;
+        // SAFETY: allocates a private slab for `TOTAL` 32-byte x86-64 stubs.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for replay hook stubs");
+            for at in 0..TOTAL {
+                let dst = mem.add(at * STRIDE);
+                let counter = (&raw const COUNTS[at]) as u64;
+                let slot_off = ((at % SLOTS) * 8) as i32;
+                let mut stub = [0xCCu8; STRIDE];
+                // mov r10, imm64(counter)
+                stub[0] = 0x49;
+                stub[1] = 0xBA;
+                stub[2..10].copy_from_slice(&counter.to_le_bytes());
+                // lock inc qword ptr [r10]
+                stub[10..14].copy_from_slice(&[0xF0, 0x49, 0xFF, 0x02]);
+                // mov rax, [rcx]
+                stub[14..17].copy_from_slice(&[0x48, 0x8B, 0x01]);
+                // mov rax, [rax - TO_ORIG]
+                stub[17..21].copy_from_slice(&[0x48, 0x8B, 0x40, (-(TO_ORIG as isize)) as i8 as u8]);
+                // jmp qword ptr [rax + slot_off]
+                stub[21..23].copy_from_slice(&[0xFF, 0xA0]);
+                stub[23..27].copy_from_slice(&slot_off.to_le_bytes());
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), dst, STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    base + AT * STRIDE
 }
 
 /// The slot of a method in its table.

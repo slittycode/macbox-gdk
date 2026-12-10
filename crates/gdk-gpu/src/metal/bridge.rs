@@ -6,8 +6,9 @@
 //! has to be found first: by its full path in `MACBOX_METAL_DLL`, else
 //! beside gdk-run.exe (Wine does not search `WINEDLLPATH` for a builtin it
 //! is asked for by name). `NtQueryVirtualMemory` with class 1000 gives the
-//! library's handle, and ntdll's `__wine_unix_call(handle, code, args)`
-//! runs entry `code` of its `__wine_unix_call_funcs` with `args`.
+//! library's handle, and ntdll's `__wine_unix_call` (or Wine 12's
+//! `*__wine_unix_call_dispatcher`) runs entry `code` of its
+//! `__wine_unix_call_funcs` with `args`.
 //!
 //! The argument structs below hold only 64-bit words and byte arrays, so
 //! Win64 and SysV lay them out alike. They must match the library's; [`ABI`]
@@ -19,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 30;
+pub(crate) const ABI: u64 = 31;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +56,9 @@ pub(crate) enum Call {
     ThreadQos = 24,
     SetResidency = 25,
     Shutdown = 26,
+    VmRemap = 27,
+    VmDetach = 28,
+    HostMemory = 29,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -66,6 +70,41 @@ pub(crate) struct ShutdownArgs {
     pub(crate) drained: u64,
     pub(crate) events_bumped: u64,
     pub(crate) residency_ended: u64,
+}
+
+/// Alias `[src, src + size)` onto `[target, target + size)` in this task (`vm_remap`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct VmRemapArgs {
+    pub(crate) target: u64,
+    pub(crate) src: u64,
+    pub(crate) size: u64,
+    pub(crate) flags: u64,
+    pub(crate) ok: u64,
+    pub(crate) kr: u64,
+    pub(crate) out_addr: u64,
+}
+
+/// Detach `[target, target + size)` back to fresh anonymous RW pages (`vm_detach`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct VmDetachArgs {
+    pub(crate) target: u64,
+    pub(crate) size: u64,
+    pub(crate) ok: u64,
+}
+
+/// macOS host memory counters via `sysctlbyname` (`host_memory`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HostMemoryArgs {
+    pub(crate) ok: u64,
+    pub(crate) total: u64,
+    pub(crate) level: u64,
+    pub(crate) has_compressor: u64,
+    pub(crate) compressor: u64,
+    pub(crate) has_swap: u64,
+    pub(crate) swap: u64,
 }
 
 /// Puts a wrap handle in (`resident = 1`) or takes it out (`resident = 0`) of
@@ -270,6 +309,9 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     /// Test switches (bit 0: the next shard save fails once); zero otherwise.
     pub(crate) test_hooks: u64,
+    /// Host architecture/translation flags: bit 0 = native arm64 Unix library,
+    /// bit 1 = process running under Rosetta 2 (`sysctl.proc_translated == 1`).
+    pub(crate) host_flags: u64,
     /// The pipeline cache folder (`MACBOX_METAL_CACHE`, else
     /// `MACBOX_CACHE_DIR`; a POSIX or Wine `Z:` path), NUL-ended; empty: none.
     pub(crate) cache: [u8; 1024],
@@ -585,9 +627,26 @@ impl Bridge {
             }
             let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
             let query = GetProcAddress(ntdll, c"NtQueryVirtualMemory".as_ptr().cast());
-            let call = GetProcAddress(ntdll, c"__wine_unix_call".as_ptr().cast());
-            let (Some(query), Some(call)) = (query, call) else {
-                return Err("ntdll has no __wine_unix_call (not under Wine?)".into());
+            let call: Option<UnixCall> =
+                if let Some(direct) = GetProcAddress(ntdll, c"__wine_unix_call".as_ptr().cast()) {
+                    Some(std::mem::transmute(direct))
+                } else if let Some(slot) =
+                    GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())
+                {
+                    let ptr = *(slot as *const *const c_void);
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(ptr))
+                    }
+                } else {
+                    None
+                };
+            let (Some(query), Some(unix_call)) = (query, call) else {
+                return Err(
+                    "ntdll has no __wine_unix_call or __wine_unix_call_dispatcher (not under Wine?)"
+                        .into(),
+                );
             };
             let query: QueryMemory = std::mem::transmute(query);
             let mut handle = 0u64;
@@ -603,10 +662,10 @@ impl Bridge {
             if status != 0 || handle == 0 {
                 return Err(format!(
                     "{path} loaded without its unix library (status {status:#x}): is it the stamped stub, and is \
-                     macbox_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
+                     macbox_metal.so in x86_64-unix or aarch64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let bridge = Bridge { handle, unix_call };
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }

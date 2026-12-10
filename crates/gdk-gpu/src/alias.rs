@@ -208,35 +208,6 @@ mod mach {
             address: rep.target_address,
         }
     }
-
-    /// Replaces `[target, target + size)` with fresh zero-filled private
-    /// anonymous pages via XNU `SYS_mmap` (`MAP_PRIVATE | MAP_FIXED | MAP_ANON`),
-    /// detaching any `mach_vm_remap` alias in place without calling wineserver.
-    pub unsafe fn unmap_to_anon(target: u64, size: u64) -> bool {
-        const SYS_MMAP: u64 = 0x0200_0000 | 197;
-        const PROT_RW: u64 = 0x3;
-        const MAP_PRIVATE_FIXED_ANON: u64 = 0x1012;
-        let ret: u64;
-        let err: u8;
-        // SAFETY: x86-64 XNU BSD syscall ABI under Rosetta 2; carry flag marks error.
-        unsafe {
-            asm!(
-                "syscall",
-                "setc {err}",
-                inlateout("rax") SYS_MMAP => ret,
-                in("rdi") target,
-                in("rsi") size,
-                in("rdx") PROT_RW,
-                in("r10") MAP_PRIVATE_FIXED_ANON,
-                in("r8") u64::MAX,
-                in("r9") 0u64,
-                err = out(reg_byte) err,
-                lateout("rcx") _,
-                lateout("r11") _,
-            );
-        }
-        err == 0 && ret == target
-    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -261,10 +232,6 @@ mod mach {
             kr: -1,
             address: 0,
         }
-    }
-
-    pub unsafe fn unmap_to_anon(_target: u64, _size: u64) -> bool {
-        false
     }
 }
 
@@ -896,15 +863,18 @@ impl MetalPhysicalHeap {
         }
         // SAFETY: the caller owns the view; the source range is in the live
         // shared Metal buffer and checked above.
-        let remap = unsafe {
-            mach::remap_shared(
+        let Some(m) = crate::metal::metal() else {
+            return false;
+        };
+        let (ok, _kr, _out) = unsafe {
+            m.vm_remap(
                 at as u64,
                 (self.address + offset) as u64,
                 len as u64,
                 mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
             )
         };
-        remap.msg == 0 && remap.kr == 0 && remap.address == at as u64
+        ok
     }
 }
 
@@ -918,7 +888,7 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
         return false;
     }
     // SAFETY: caller owns `[at, at + len)`, 64 KiB aligned.
-    unsafe { mach::unmap_to_anon(at as u64, len as u64) }
+    crate::metal::metal().is_some_and(|m| unsafe { m.vm_detach(at as u64, len as u64) })
 }
 
 impl Drop for MetalPhysicalHeap {
@@ -932,7 +902,10 @@ impl Drop for MetalPhysicalHeap {
 pub fn metal_physical_heaps() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = crate::metal::on() && crate::watch::rosetta() && crate::metal::metal().is_some();
+        let on = crate::metal::on()
+            && crate::watch::wine_darwin()
+            && crate::metal::metal().is_some()
+            && std::env::var_os("MACBOX_METAL_PHYSICAL_HEAPS").is_none_or(|v| v != "0");
         if on {
             tracing::info!("Metal physical-section heaps enabled (mach_vm_remap onto shared MTLBuffers)");
         }

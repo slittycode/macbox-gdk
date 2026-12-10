@@ -2347,8 +2347,128 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never 0 or 1).
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "arm64ec")]
+    {
+        if has_arm64_aes() {
+            // SAFETY: `has_arm64_aes()` verified runtime ARMv8 AES crypto support.
+            return unsafe { hash_bytes_arm64_aes(bytes) };
+        }
+    }
+    hash_bytes_scalar(bytes)
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+fn has_arm64_aes() -> bool {
+    // 0 = uninit, 1 = scalar fallback, 2 = ARMv8 AES crypto available.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            use windows_sys::Win32::System::Threading::{
+                IsProcessorFeaturePresent, PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE,
+            };
+            // SAFETY: pure query of OS processor feature flags.
+            let ok = unsafe { IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0 };
+            STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[cfg(target_arch = "arm64ec")]
+#[target_feature(enable = "aes")]
+unsafe fn hash_bytes_arm64_aes(bytes: &[u8]) -> u64 {
+    use std::arch::aarch64::*;
+
+    // SAFETY: caller verified `aes` support; NEON is baseline on `arm64ec`;
+    // every pointer load stays strictly inside `bytes.as_ptr()..bytes.as_ptr().add(bytes.len())`.
+    unsafe {
+        let lane = |lo: u64, hi: u64| -> uint8x16_t {
+            let pair = [lo, hi];
+            vld1q_u8(pair.as_ptr().cast::<u8>())
+        };
+        let mut h0 = lane(0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c);
+        let mut h1 = lane(0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95);
+        let mut h2 = lane(0x2545_f491_4f6c_dd1d, 0xd6e8_feb8_6659_fd93);
+        let mut h3 = lane(0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb);
+        let mut nz0 = vdupq_n_u8(0);
+        let mut nz1 = vdupq_n_u8(0);
+
+        let mut ptr = bytes.as_ptr();
+        let mut rem = bytes.len();
+        while rem >= 64 {
+            let v0 = vld1q_u8(ptr);
+            let v1 = vld1q_u8(ptr.add(16));
+            let v2 = vld1q_u8(ptr.add(32));
+            let v3 = vld1q_u8(ptr.add(48));
+            nz0 = vorrq_u8(nz0, v0);
+            nz1 = vorrq_u8(nz1, v1);
+            nz0 = vorrq_u8(nz0, v2);
+            nz1 = vorrq_u8(nz1, v3);
+            h0 = vaesmcq_u8(vaeseq_u8(h0, v0));
+            h1 = vaesmcq_u8(vaeseq_u8(h1, v1));
+            h2 = vaesmcq_u8(vaeseq_u8(h2, v2));
+            h3 = vaesmcq_u8(vaeseq_u8(h3, v3));
+            ptr = ptr.add(64);
+            rem -= 64;
+        }
+        while rem >= 16 {
+            let v = vld1q_u8(ptr);
+            nz0 = vorrq_u8(nz0, v);
+            h0 = vaesmcq_u8(vaeseq_u8(h0, v));
+            ptr = ptr.add(16);
+            rem -= 16;
+        }
+
+        let nz_u64 = vreinterpretq_u64_u8(vorrq_u8(nz0, nz1));
+        let mut nz = vgetq_lane_u64::<0>(nz_u64) | vgetq_lane_u64::<1>(nz_u64);
+
+        let len_v = lane(
+            (bytes.len() as u64) ^ 0x6c62_272e_07bb_0142,
+            (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+        h0 = vaesmcq_u8(vaeseq_u8(h0, veorq_u8(h1, len_v)));
+        h2 = vaesmcq_u8(vaeseq_u8(h2, veorq_u8(h3, len_v)));
+        let acc = vreinterpretq_u64_u8(vaesmcq_u8(vaeseq_u8(
+            vaesmcq_u8(vaeseq_u8(h0, h2)),
+            len_v,
+        )));
+        let mut h = splitmix64(vgetq_lane_u64::<0>(acc) ^ vgetq_lane_u64::<1>(acc).rotate_left(29));
+
+        if rem >= 8 {
+            let w = u64::from_le_bytes(std::slice::from_raw_parts(ptr, 8).try_into().unwrap());
+            nz |= w;
+            h = splitmix64(h ^ w);
+            ptr = ptr.add(8);
+            rem -= 8;
+        }
+        if rem > 0 {
+            let mut tail_w = 0u64;
+            for i in 0..rem {
+                tail_w |= u64::from(*ptr.add(i)) << (i * 8);
+            }
+            nz |= tail_w;
+            h = splitmix64(h ^ tail_w);
+        }
+        if nz == 0 { 1 } else { h | 4 }
+    }
+}
+
+fn hash_bytes_scalar(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0100_0000_01b3;
     let mut h0 = 0xcbf2_9ce4_8422_2325u64;
     let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
@@ -2389,7 +2509,11 @@ fn hash_sub_and_pages(sub_bytes: &[u8], rel_pages: &[(usize, usize, usize)], pag
         return hash_bytes(sub_bytes);
     }
     let aligned = rel_pages.iter().all(|&(_, rlo, rhi)| (rlo & 31) == 0 && (rhi & 31) == 0 && rlo <= rhi && rhi <= sub_bytes.len());
-    if !aligned {
+    #[cfg(target_arch = "arm64ec")]
+    let use_scalar_fused = aligned && !has_arm64_aes();
+    #[cfg(not(target_arch = "arm64ec"))]
+    let use_scalar_fused = aligned;
+    if !use_scalar_fused {
         let h = hash_bytes(sub_bytes);
         if h == 1 {
             for &(pi, _, _) in rel_pages {
@@ -2521,6 +2645,50 @@ fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool 
     (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
 }
 
+/// Fast inline 64-byte NEON copy for direct-mapped texture staging on ARM64EC:
+/// avoids importing `VCRUNTIME140.dll!memcpy -> ucrtbase.dll!memmove`, which
+/// falls back to a scalar bit-shift loop whenever `(src & 7) != (dst & 7)`.
+#[cfg(target_arch = "arm64ec")]
+#[inline]
+unsafe fn copy_nonoverlapping_arm64(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::aarch64::{vld1q_u8, vst1q_u8};
+
+    // SAFETY: caller guarantees `[src, src + len)` and `[dst, dst + len)` are
+    // valid, non-overlapping slices of `len` bytes.
+    unsafe {
+        if len < 16 {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+            return;
+        }
+        let mut s = src;
+        let mut d = dst;
+        let mut rem = len;
+        while rem >= 64 {
+            let v0 = vld1q_u8(s);
+            let v1 = vld1q_u8(s.add(16));
+            let v2 = vld1q_u8(s.add(32));
+            let v3 = vld1q_u8(s.add(48));
+            vst1q_u8(d, v0);
+            vst1q_u8(d.add(16), v1);
+            vst1q_u8(d.add(32), v2);
+            vst1q_u8(d.add(48), v3);
+            s = s.add(64);
+            d = d.add(64);
+            rem -= 64;
+        }
+        while rem >= 16 {
+            vst1q_u8(d, vld1q_u8(s));
+            s = s.add(16);
+            d = d.add(16);
+            rem -= 16;
+        }
+        if rem > 0 {
+            let tail = len - 16;
+            vst1q_u8(dst.add(tail), vld1q_u8(src.add(tail)));
+        }
+    }
+}
+
 /// Copies `len` bytes from title memory `src` into `dst`. When `direct_res` is
 /// true, the caller holds `watch::with_metal_physical_read` confirming
 /// `[src, src + len)` lies wholly inside a live committed Metal physical
@@ -2533,6 +2701,9 @@ fn copy_title_bytes(dst: *mut u8, src: *const u8, len: usize, direct_res: bool) 
     if direct_res {
         // SAFETY: caller holds `METAL_PHYSICAL_RESERVATIONS.read()` over a
         // committed direct-mapped Metal physical reservation covering `[src, src + len)`.
+        #[cfg(target_arch = "arm64ec")]
+        unsafe { copy_nonoverlapping_arm64(dst, src, len) };
+        #[cfg(not(target_arch = "arm64ec"))]
         unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
     } else {
         crate::host::copy_mapped(dst, src, len, false);
@@ -4028,5 +4199,64 @@ mod tests {
         base.mip_levels = 1;
         base.flags = RENDER_TARGET | UNORDERED;
         assert_eq!(usage_for_with(&base, true), 1 | 2 | 4 | 0x10);
+    }
+
+    #[cfg(target_arch = "arm64ec")]
+    #[test]
+    fn hash_bytes_arm64_aes_sentinels_and_avalanche() {
+        let check_fn = |f: fn(&[u8]) -> u64| {
+            for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 257, 4096] {
+                let z = vec![0u8; len];
+                assert_eq!(f(&z), 1, "zero slice len={len}");
+            }
+            for len in [1usize, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 257, 4096] {
+                let mut a = vec![0u8; len];
+                a[len - 1] = 1;
+                let ha = f(&a);
+                assert!(ha >= 4 && (ha & 4) != 0, "non-zero sentinel len={len} got={ha:#x}");
+                let mut b = a.clone();
+                b[0] ^= 0x80;
+                if len > 1 {
+                    assert_ne!(ha, f(&b), "collision on first-byte flip len={len}");
+                }
+            }
+        };
+        check_fn(hash_bytes_scalar);
+        if has_arm64_aes() {
+            check_fn(|b| unsafe { hash_bytes_arm64_aes(b) });
+        }
+    }
+
+    #[cfg(target_arch = "arm64ec")]
+    #[test]
+    fn copy_nonoverlapping_arm64_matches_all_alignments_and_lengths() {
+        let lengths = [0usize, 1, 7, 15, 16, 17, 31, 63, 64, 65, 127, 128, 129, 257, 1031];
+        let mut src_buf = vec![0u8; 1056];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(73).wrapping_add(19)) as u8;
+        }
+        let mut dst_buf = vec![0xA5u8; 1056];
+        for src_off in 0..8 {
+            for dst_off in 0..8 {
+                for &len in &lengths {
+                    dst_buf.fill(0xA5);
+                    // SAFETY: disjoint buffers with room for `off + len`.
+                    unsafe {
+                        copy_nonoverlapping_arm64(
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            src_buf.as_ptr().add(src_off),
+                            len,
+                        );
+                    }
+                    assert!(dst_buf[..dst_off].iter().all(|&b| b == 0xA5));
+                    assert_eq!(
+                        &dst_buf[dst_off..dst_off + len],
+                        &src_buf[src_off..src_off + len],
+                        "mismatch src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                    assert!(dst_buf[dst_off + len..].iter().all(|&b| b == 0xA5));
+                }
+            }
+        }
     }
 }
