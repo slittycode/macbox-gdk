@@ -22,6 +22,12 @@ jobs:
       - uses: actions/checkout@v5
       - run: cargo run --locked -p xtask -- policy
 
+  profile-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/macos/tests/profile-harness-slow.sh
+
   test-host:
     runs-on: ubuntu-latest
     timeout-minutes: 30

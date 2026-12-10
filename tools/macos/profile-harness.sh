@@ -228,11 +228,11 @@ def main():
         lines.append("")
 
     # Frame summaries (steady-state)
-    f_all = [kv for kv, _ in run["frame_summaries"] if kv.get("fps", 0) > 0.5]
+    f_all = [kv for kv, _ in run["frame_summaries"]]
     f_ss = steady_slice(f_all)
-    lines.append(f"## 1. Frame Rate & Pacing (steady-state {len(f_ss)}/{len(f_all)} 5s windows)")
+    lines.append(f"## 1. Frame Rate & Pacing (steady-state {len(f_ss)}/{len(f_all)} reporting windows)")
     if f_ss:
-        lines.append(f"- **FPS (native present):** avg `{fmt(mean([x['fps'] for x in f_ss]))}` | min `{fmt(min(x['fps'] for x in f_ss))}` | max `{fmt(max(x['fps'] for x in f_ss))}`")
+        lines.append(f"- **FPS (native present, window mean):** avg `{fmt(mean([x['fps'] for x in f_ss]))}` | min `{fmt(min(x['fps'] for x in f_ss))}` | max `{fmt(max(x['fps'] for x in f_ss))}`")
         lines.append(f"- **Frame ms:** avg `{fmt(mean([x.get('frame_ms',0) for x in f_ss]),1)}` | p50 `{fmt(mean([x.get('p50_ms',0) for x in f_ss]),1)}` | p95 `{fmt(mean([x.get('p95_ms',0) for x in f_ss]),1)}` | p99 `{fmt(mean([x.get('p99_ms',0) for x in f_ss]),1)}` | max `{fmt(max(x.get('max_ms',0) for x in f_ss),1)}`")
         lines.append(f"- **Stalls >100ms:** total `{int(sum(x.get('over_100ms',0) for x in f_ss))}`")
         lines.append(f"- **GPU ms (reported):** `{fmt(mean([x.get('gpu_ms',0) for x in f_ss]),1)}` | **Upload ms:** `{fmt(mean([x.get('upload_ms',0) for x in f_ss]),2)}` | **Present CPU ms:** `{fmt(mean([x.get('present_ms',0) for x in f_ss]),2)}`")
