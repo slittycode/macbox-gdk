@@ -48,3 +48,9 @@ jobs:
       # crates on Windows while full workspace unit tests run in test-host.
       - name: Non-D3D12 workspace tests (Windows)
         run: cargo test --workspace --exclude gdk-gpu --exclude gdk-shader --locked
+
+  profile-process-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/macos/tests/profile-process-isolation.sh
