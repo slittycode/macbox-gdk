@@ -222,10 +222,19 @@ type Ends = (Arc<Shadow>, BTreeMap<u64, u32>, BTreeMap<u64, u32>);
 
 /// One more (`add`) or one fewer of `at` in `counts`.
 fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
-    let n = counts.entry(at).or_insert(0);
-    *n = if add { *n + 1 } else { n.saturating_sub(1) };
-    if *n == 0 {
-        counts.remove(&at);
+    match counts.entry(at) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let n = entry.get_mut();
+            *n = if add { *n + 1 } else { n.saturating_sub(1) };
+            if *n == 0 {
+                entry.remove();
+            }
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            if add {
+                entry.insert(1);
+            }
+        }
     }
 }
 
@@ -1917,6 +1926,71 @@ mod tests {
     use crate::object::{HRESULT, S_OK};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::s;
+
+    #[test]
+    fn tally_updates_shared_and_missing_counts() {
+        let mut counts = BTreeMap::new();
+        tally(&mut counts, 7, false);
+        assert!(counts.is_empty());
+        tally(&mut counts, 7, true);
+        tally(&mut counts, 7, true);
+        tally(&mut counts, 9, true);
+        assert_eq!(counts, BTreeMap::from([(7, 2), (9, 1)]));
+        tally(&mut counts, 7, false);
+        tally(&mut counts, 9, false);
+        assert_eq!(counts, BTreeMap::from([(7, 1)]));
+        tally(&mut counts, 7, false);
+        tally(&mut counts, 7, false);
+        assert!(counts.is_empty());
+    }
+
+    /// Run under Wine with `test-wine.sh --release -p gdk-gpu --lib tally_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn tally_throughput() {
+        use std::{hint::black_box, time::Instant};
+        fn old(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
+            let n = counts.entry(at).or_insert(0);
+            *n = if add { *n + 1 } else { n.saturating_sub(1) };
+            if *n == 0 {
+                counts.remove(&at);
+            }
+        }
+        fn timed<const OLD: bool>(size: u64, count: u32) -> u128 {
+            let mut map: BTreeMap<u64, u32> = (0..size).map(|k| (k, count)).collect();
+            let now = Instant::now();
+            for i in 0..100_000u64 {
+                let k = black_box(i.wrapping_mul(4051) % size);
+                if OLD {
+                    old(&mut map, k, false);
+                    old(&mut map, k, true);
+                } else {
+                    tally(&mut map, k, false);
+                    tally(&mut map, k, true);
+                }
+            }
+            let elapsed = now.elapsed();
+            black_box(map);
+            elapsed.as_nanos() / 200_000
+        }
+        for size in [16u64, 512, 8192] {
+            for count in [1u32, 2] {
+                let (mut before, mut after) = (Vec::new(), Vec::new());
+                for i in 0..11 {
+                    if i % 2 == 0 {
+                        before.push(timed::<true>(size, count));
+                        after.push(timed::<false>(size, count));
+                    } else {
+                        after.push(timed::<false>(size, count));
+                        before.push(timed::<true>(size, count));
+                    }
+                }
+                before.sort_unstable();
+                after.sort_unstable();
+                println!("{size} keys, count {count}: {} -> {} ns/op", before[5], after[5]);
+            }
+        }
+    }
 
     /// Reads slots 0 (raw buffer) and 2 (texture) of the heap and writes
     /// slot 1 (raw unordered buffer): through a table over the heap's
