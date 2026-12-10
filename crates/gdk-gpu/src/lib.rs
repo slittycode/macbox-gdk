@@ -142,6 +142,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub(crate) mod snap;
 #[cfg(any(windows, test))]
 mod copy_back_spans;
 #[cfg(any(windows, test))]

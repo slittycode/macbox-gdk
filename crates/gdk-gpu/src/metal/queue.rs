@@ -253,16 +253,22 @@ pub(crate) fn present(
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    crate::snap::poll_trigger(frame);
+    crate::snap::tick_metal_deferred_free(frame);
     let Some(m) = super::metal() else {
         return;
     };
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
-    if needs_refit {
+    if crate::snap::needs_sync() || needs_refit {
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, true);
+        m.present(frame, size, tex_h, ov_h, needs_refit);
+        if crate::snap::needs_sync() {
+            super::memory::wait_for_gpu();
+            crate::snap::on_metal_present(frame, texture.as_ref());
+        }
         return;
     }
     {
@@ -402,9 +408,25 @@ fn pump(s: &mut State) -> u32 {
                 let mut prelude = super::Stream::default();
                 for u in &segment.twin_uses {
                     let Some(newer) = u.depth.twin_newer() else { continue };
+                    let was = newer.load(Ordering::Relaxed);
                     let (to_depth, after) =
-                        crate::list::metal::twin_submitted(u.first, u.late, u.last, newer.load(Ordering::Relaxed));
+                        crate::list::metal::twin_submitted(u.first, u.late, u.last, was);
                     newer.store(after, Ordering::Relaxed);
+                    if crate::snap::trace_queue_twin_on() && crate::snap::is_traced_shadow(&u.depth) {
+                        crate::snap::trace_queue_twin(format!(
+                            "queue_twin h={:#x} {}x{}x{} first={} late={:?} last={:?} was={} to_depth={:?} after={}",
+                            u.depth.handle,
+                            u.depth.width,
+                            u.depth.height,
+                            u.depth.depth_or_layers,
+                            u.first,
+                            u.late,
+                            u.last,
+                            was,
+                            to_depth,
+                            after,
+                        ));
+                    }
                     if let Some(to_depth) = to_depth {
                         u.depth.record_twin_sync(to_depth, &mut prelude);
                     }

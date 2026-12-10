@@ -95,6 +95,12 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Number of descriptors in this heap.
+    #[cfg(windows)]
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
     /// Whether this is a sampler heap.
     #[cfg(windows)]
     pub(crate) fn samplers(&self) -> bool {
