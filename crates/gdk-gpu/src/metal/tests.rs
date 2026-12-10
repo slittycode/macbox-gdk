@@ -3500,3 +3500,211 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
         m.release(h);
     }
 }
+
+/// Regression test for typed-buffer (`MTLTextureTypeTextureBuffer`) vs plain
+/// `MTLBuffer` cross-cache coherency inside a single concurrent compute encoder.
+/// Exercises:
+/// 1. Typed-buffer UAV write -> `BARRIER_SCOPE_BUF_ONLY_BIT` (with resource handle
+///    and without `BARRIER_TYPED_TEX_BIT`, modeling a recording-time heap-sync race)
+///    -> plain-buffer read.
+/// 2. Plain-buffer UAV write -> `BARRIER_SCOPE_BUF_ONLY_BIT | BARRIER_TYPED_TEX_BIT`
+///    (even after an unrelated plain `BUF_ONLY` barrier cleared `compute_dirty & 1`
+///    and across an intervening per-resource `bar_res` barrier) -> `DISPATCH_READ_TYPED_BIT`
+///    typed-buffer read.
+/// 3. Plain-buffer UAV write -> global full-scope `barrier()` -> typed-buffer read.
+/// 4. Typed-buffer UAV write -> inline compute `copy()` and `BARRIER_SCOPE_TEX_ONLY_BIT`.
+#[test]
+fn typed_buffer_scoped_barriers_preserve_cross_cache_coherency() {
+    let Some(m) = bridge("typed_buffer_scoped_barriers_preserve_cross_cache_coherency") else { return };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+    let header = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct MslHeapEntry { ulong gpu; ulong view; ulong metadata; };
+template <typename T>
+struct MslTexSlot { ulong gpu; T tex; ulong metadata; };
+"#;
+    let typed_write_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint tag = *reinterpret_cast<constant uint*>(root_args + 4);
+    texture_buffer<uint, access::write> tb =
+        reinterpret_cast<const device MslTexSlot<texture_buffer<uint, access::write>>*>(view_heap)[slot].tex;
+    tb.write(uint4(tag | i, 0, 0, 0), i);
+}}
+"#
+    );
+    let typed_read_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint in_slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint out_slot = *reinterpret_cast<constant uint*>(root_args + 4);
+    texture_buffer<uint, access::read> tb =
+        reinterpret_cast<const device MslTexSlot<texture_buffer<uint, access::read>>*>(view_heap)[in_slot].tex;
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[out_slot].gpu);
+    dst[i] = tb.read(i).x;
+}}
+"#
+    );
+    let plain_write_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint tag = *reinterpret_cast<constant uint*>(root_args + 4);
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[slot].gpu);
+    dst[i] = tag | i;
+}}
+"#
+    );
+    let plain_read_msl = format!(
+        r#"{header}
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {{
+    (void)sampler_heap;
+    uint i = tid.x;
+    uint in_slot = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint out_slot = *reinterpret_cast<constant uint*>(root_args + 4);
+    const device uint *src = reinterpret_cast<const device uint*>(view_heap[in_slot].gpu);
+    device uint *dst = reinterpret_cast<device uint*>(view_heap[out_slot].gpu);
+    dst[i] = src[i];
+}}
+"#
+    );
+
+    let p_tw = m.compute_pipeline_msl(&typed_write_msl, [64, 1, 1]).expect("typed_write pipeline");
+    let p_tr = m.compute_pipeline_msl(&typed_read_msl, [64, 1, 1]).expect("typed_read pipeline");
+    let p_pw = m.compute_pipeline_msl(&plain_write_msl, [64, 1, 1]).expect("plain_write pipeline");
+    let p_pr = m.compute_pipeline_msl(&plain_read_msl, [64, 1, 1]).expect("plain_read pipeline");
+
+    const N: usize = 4096;
+    const GROUPS: [u32; 3] = [(N / 64) as u32, 1, 1];
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 18));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let bv = m
+        .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
+        .expect("R32_UINT texture_buffer view");
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(0).write(TestEntry { gpu: 0, view: bv.resource_id, metadata: (N * 4) as u64 });
+        views.add(1).write(TestEntry { gpu: wd.gpu, view: 0, metadata: (N * 4) as u64 });
+        views.add(2).write(TestEntry { gpu: wd.gpu + 0x10000, view: 0, metadata: (N * 4) as u64 });
+        views.add(3).write(TestEntry { gpu: wd.gpu + 0x20000, view: 0, metadata: (N * 4) as u64 });
+        views.add(4).write(TestEntry { gpu: wd.gpu + 0x30000, view: 0, metadata: (N * 4) as u64 });
+    }
+    let args = |a: u32, b: u32| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&a.to_le_bytes());
+        out[4..8].copy_from_slice(&b.to_le_bytes());
+        out
+    };
+    let f_tw = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT | Stream::DISPATCH_WRITE_TYPED_BIT;
+    let f_tr = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT | Stream::DISPATCH_READ_TYPED_BIT;
+    let f_pw = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT;
+    let f_pr = Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT;
+
+    let errors_before = m.errors();
+    for iter in 0..8u32 {
+        let base = (iter + 1) << 24;
+        let dwords = data.words();
+        for i in 0..N {
+            dwords[i] = base | 0x110000 | i as u32;
+            dwords[0x10000 / 4 + i] = 0;
+            dwords[0x20000 / 4 + i] = 0;
+            dwords[0x30000 / 4 + i] = 0;
+        }
+        let mut s = Stream::default();
+        // Prime both plain and texture caches on buffer A inside the same encoder.
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        s.barrier();
+
+        // 1. Typed write -> BUF_ONLY resource barrier WITHOUT BARRIER_TYPED_TEX_BIT -> plain read (slot 2).
+        let tag1 = base | 0x220000;
+        s.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag1), GROUPS, f_tw);
+        s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[wd.handle]);
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s.barrier();
+
+        // 2. Plain write -> BUF_ONLY | TYPED_TEX barrier (after an earlier plain
+        //    BUF_ONLY barrier cleared `compute_dirty & 1`, and across a subsequent
+        //    per-resource `bar_res` barrier) -> typed read (slot 3).
+        let tag2 = base | 0x330000;
+        s.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag2), GROUPS, f_pw);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT);
+        s.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(2, 4), GROUPS, f_pr);
+        s.barrier_resources(0, &[wd.handle]);
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        s.barrier();
+
+        // 3. Plain write -> global full-scope barrier (narrowed to Buffers) -> typed read (slot 4).
+        let tag3 = base | 0x440000;
+        s.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag3), GROUPS, f_pw);
+        s.barrier();
+        s.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 4), GROUPS, f_tr);
+
+        let serial = m.submit(&mut s).expect("submit part 1");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish part 1");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag1 | i as u32, "iter {iter} case 1 (typed->buf_only->plain) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag2 | i as u32, "iter {iter} case 2 (plain->buf_only->typed) at {i}");
+            assert_eq!(dwords[0x30000 / 4 + i], tag3 | i as u32, "iter {iter} case 3 (plain->global_bar->typed) at {i}");
+        }
+
+        // 4. Typed write -> inline K_COPY (slot 2) and typed write -> TEX_ONLY -> typed read (slot 3).
+        let tag4 = base | 0x550000;
+        let tag5 = base | 0x660000;
+        let mut s2 = Stream::default();
+        s2.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag4), GROUPS, f_tw);
+        s2.copy((wd.handle, 0), (wd.handle, 0x10000), (N * 4) as u64);
+        s2.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag5), GROUPS, f_tw);
+        s2.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
+        s2.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(0, 3), GROUPS, f_tr);
+        let serial2 = m.submit(&mut s2).expect("submit part 2");
+        assert!(m.wait(serial2, Duration::from_secs(5)) >= serial2, "GPU did not finish part 2");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag4 | i as u32, "iter {iter} case 4a (typed->inline_copy) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag5 | i as u32, "iter {iter} case 4b (typed->tex_only->typed) at {i}");
+        }
+    }
+    assert_eq!(m.errors(), errors_before, "typed-buffer barrier regression test produced GPU errors");
+    for h in [wh.handle, ws.handle, wd.handle, bv.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
+        m.release(h);
+    }
+}

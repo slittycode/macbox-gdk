@@ -1196,7 +1196,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
             | u32::from(*heap_domains & 0xf) << 6
-            | u32::from(*writes_title_memory) << 10,
+            | u32::from(*writes_title_memory) << 10
+            | u32::from((*heap_domains >> 4) & 0x7) << 11,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -1290,10 +1291,10 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         host_reads.push((0..len.min(4096)).map(|_| r.word()).collect::<Option<Vec<u32>>>()?);
     }
     let heap = memory & 8 != 0;
-    let heap_domains = ((memory >> 6) & 0xf) as u8;
+    let heap_domains = (((memory >> 6) & 0xf) | (((memory >> 11) & 0x7) << 4)) as u8;
     // Backfill legacy VSH2 compute entries that predate per-domain bindless
     // ResourceHeap masks (re-translates to identical DXIL -> 100% Metal archive hit).
-    if stage == HwStage::Cs && heap && heap_domains == 0 {
+    if stage == HwStage::Cs && heap && (heap_domains & 0xf) == 0 {
         return None;
     }
     let msl = match r.word()? {

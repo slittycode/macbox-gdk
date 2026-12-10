@@ -48,6 +48,8 @@ pub(crate) struct Raster {
 pub(crate) struct ComputeAccess {
     pub(crate) uav_write_mask: u8,
     pub(crate) read_mask: u8,
+    pub(crate) reads_typed_buf: bool,
+    pub(crate) writes_typed_buf: bool,
     pub(crate) unbounded_buf_read: bool,
     pub(crate) unbounded_buf_write: bool,
     pub(crate) unbounded_tex_read: bool,
@@ -58,6 +60,8 @@ impl ComputeAccess {
     const CONSERVATIVE: Self = Self {
         uav_write_mask: 3,
         read_mask: 3,
+        reads_typed_buf: true,
+        writes_typed_buf: true,
         unbounded_buf_read: true,
         unbounded_buf_write: true,
         unbounded_tex_read: true,
@@ -79,6 +83,8 @@ impl ComputeAccess {
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
+            reads_typed_buf: t.host.reads_typed_buffer(),
+            writes_typed_buf: t.host.writes_typed_buffer(),
             unbounded_buf_read: false,
             unbounded_buf_write: false,
             unbounded_tex_read: false,
@@ -183,6 +189,12 @@ impl ComputeAccess {
             if !has_root_srv_desc {
                 out.unbounded_buf_read = true;
             }
+        }
+        if !t.host.typed_domains_known() && (out.uav_write_mask & 1) != 0 {
+            out.writes_typed_buf = true;
+        }
+        if out.writes_typed_buf {
+            out.uav_write_mask |= 1;
         }
         out
     }

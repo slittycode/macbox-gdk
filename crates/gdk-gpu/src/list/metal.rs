@@ -462,9 +462,13 @@ struct ComputeWave {
     pending_barrier_res: Vec<(Handle, Option<(u64, u64, u64)>)>,
     /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
     pending_barrier_global: bool,
+    /// True if any deferred buffer barrier overlapped a live typed-buffer view.
+    pending_barrier_typed: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
     /// forward so a later conflicting dispatch still emits the barrier).
     deferred_barrier_seen: u8,
+    /// Carried forward from `pending_barrier_typed` when an explicit buffer barrier is elided.
+    deferred_barrier_typed: bool,
     /// Reusable scratch for `collect_compute_access`.
     scratch: DispatchAccess,
 }
@@ -508,7 +512,9 @@ impl ComputeWave {
         self.pending_barrier_flags = 0;
         self.pending_barrier_res.clear();
         self.pending_barrier_global = false;
+        self.pending_barrier_typed = false;
         self.deferred_barrier_seen = 0;
+        self.deferred_barrier_typed = false;
     }
 
     fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64, u64)>)]) {
@@ -542,6 +548,8 @@ impl ComputeWave {
             self.unk_buf_w = false;
             self.pending_barrier_scope &= !1;
             self.deferred_barrier_seen &= !1;
+            self.pending_barrier_typed = false;
+            self.deferred_barrier_typed = false;
         }
         if scope & 2 != 0 {
             self.tex_reads.clear();
@@ -555,6 +563,7 @@ impl ComputeWave {
             self.pending_barrier_flags = 0;
             self.pending_barrier_res.clear();
             self.pending_barrier_global = false;
+            self.pending_barrier_typed = false;
         }
     }
 
@@ -1228,11 +1237,17 @@ impl Recording {
             let mut flags = self.wave.pending_barrier_flags;
             if scope == 1 {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                if self.wave.pending_barrier_typed {
+                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
+                }
             } else if scope == 2 {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
                     | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
             }
-            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
+            if !self.wave.pending_barrier_global
+                && !self.wave.pending_barrier_typed
+                && !self.wave.pending_barrier_res.is_empty()
+            {
                 let res = std::mem::take(&mut self.wave.pending_barrier_res);
                 self.emit_barrier_with_res(flags, &res);
             } else {
@@ -1376,7 +1391,7 @@ impl Recording {
                                     } else {
                                         acc.buf_reads.push(range);
                                     }
-                                } else if tex != 0 {
+                                } else if is_tex && tex != 0 {
                                     if is_uav {
                                         acc.tex_writes.push(tex);
                                     } else {
@@ -1415,6 +1430,12 @@ impl Recording {
         }
         if ca.uav_write_mask & 2 != 0 {
             hflags |= crate::metal::Stream::DISPATCH_WRITE_TEX_BIT;
+        }
+        if ca.reads_typed_buf {
+            hflags |= crate::metal::Stream::DISPATCH_READ_TYPED_BIT;
+        }
+        if ca.writes_typed_buf {
+            hflags |= crate::metal::Stream::DISPATCH_WRITE_TYPED_BIT;
         }
         if !self.wave_plan {
             return hflags;
@@ -1458,14 +1479,23 @@ impl Recording {
             }
         }
         if emit_scope != 0 {
+            let wave_buf_typed = (emit_scope & 1 != 0)
+                && self.wave.buf_write_handles.iter().any(|&(_, fix)| {
+                    fix.is_some_and(|(va, len)| crate::descriptor::metal::has_live_typed_range(va, len))
+                });
+            let emit_typed = (emit_scope & 1 != 0)
+                && (self.wave.pending_barrier_typed || self.wave.deferred_barrier_typed || wave_buf_typed);
             let mut flags = self.wave.pending_barrier_flags;
             if emit_scope == 1 {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                if emit_typed {
+                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
+                }
             } else if emit_scope == 2 {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
                     | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
             }
-            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
+            if !self.wave.pending_barrier_global && !emit_typed && !self.wave.pending_barrier_res.is_empty() {
                 let res = std::mem::take(&mut self.wave.pending_barrier_res);
                 self.emit_barrier_with_res(flags, &res);
                 // Remove synchronized handles from the active wave so later
@@ -1481,16 +1511,23 @@ impl Recording {
                 }
                 self.wave.pending_barrier_scope &= !emit_scope;
                 self.wave.deferred_barrier_seen &= !emit_scope;
+                if emit_scope & 1 != 0 {
+                    self.wave.pending_barrier_typed = false;
+                    self.wave.deferred_barrier_typed = false;
+                }
                 if self.wave.pending_barrier_scope == 0 {
                     self.wave.pending_barrier_flags = 0;
                     self.wave.pending_barrier_global = false;
+                    self.wave.pending_barrier_typed = false;
                 }
             } else {
                 // Even for NULL-resource UAV barriers, if every write in `emit_scope`
                 // has a concrete tracked Metal handle (<= 8 total), synchronize only
                 // those exact resources instead of draining the entire GPU.
+                // Skip handle-narrowing when `emit_typed` is set: `memoryBarrierWithResources`
+                // on an `MTLBuffer` cannot flush/invalidate `MTLTextureTypeTextureBuffer` views.
                 let mut wave_res: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-                let mut exact = true;
+                let mut exact = !emit_typed;
                 if emit_scope & 1 != 0 {
                     if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
                         wave_res.extend(
@@ -1533,8 +1570,10 @@ impl Recording {
             // Elided explicit barrier: remember the domain crossed so any later
             // dispatch in this wave that conflicts with earlier work still gets it.
             self.wave.deferred_barrier_seen |= self.wave.pending_barrier_scope;
+            self.wave.deferred_barrier_typed |= self.wave.pending_barrier_typed;
             self.wave.pending_barrier_scope = 0;
             self.wave.pending_barrier_flags = 0;
+            self.wave.pending_barrier_typed = false;
         }
         if was_active && (conflict == 0 || emit_scope != 0) {
             hflags |= crate::metal::Stream::DISPATCH_NO_IMP_BARRIER_BIT;
@@ -3211,12 +3250,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
+            let any_typed_buf = !global_barrier
+                && all_buffers
+                && touched.iter().any(|&res| {
+                    crate::resource::buffer_bytes(res)
+                        .is_some_and(|(p, n)| crate::descriptor::metal::has_live_typed_range(p as u64, n as u64))
+                });
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
                     | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT;
             } else if !global_barrier && all_buffers {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                if any_typed_buf {
+                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
+                }
             }
             if !global_barrier && !needs_compute_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_COMPUTE_BIT;
@@ -3227,7 +3275,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier && !any_typed_buf && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
@@ -3311,6 +3359,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
+                    if any_typed_buf {
+                        r.wave.pending_barrier_typed = true;
+                    }
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
@@ -3568,12 +3619,21 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
         }
         if need_barrier {
+            let any_typed_buf = !global_barrier
+                && all_buffers
+                && touched.iter().any(|&res| {
+                    crate::resource::buffer_bytes(res)
+                        .is_some_and(|(p, n)| crate::descriptor::metal::has_live_typed_range(p as u64, n as u64))
+                });
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
                     | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT;
             } else if !global_barrier && all_buffers {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                if any_typed_buf {
+                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
+                }
             }
             if !global_barrier && !needs_compute_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_COMPUTE_BIT;
@@ -3584,7 +3644,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-            if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
+            if !global_barrier && !any_typed_buf && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
@@ -3662,6 +3722,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
+                    if any_typed_buf {
+                        r.wave.pending_barrier_typed = true;
+                    }
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {

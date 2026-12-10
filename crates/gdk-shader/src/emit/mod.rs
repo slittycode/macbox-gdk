@@ -674,9 +674,10 @@ pub struct HostShader {
     /// Whether some of those are unordered access views: it may write
     /// through any of the heap's.
     pub heap_writes: bool,
-    /// Per-domain bindless `ResourceHeap` access mask:
+    /// Per-domain bindless `ResourceHeap` access mask and typed-buffer flags:
     /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write
-    /// (0 falls back to conservative `3` when `heap`/`heap_writes` is true).
+    /// (0 falls back to conservative `3` when `heap`/`heap_writes` is true);
+    /// bit 4 = typed-buffer read, bit 5 = typed-buffer write, bit 6 = typed flags known.
     pub heap_domains: u8,
     /// Whether it marks the pages it writes through buffer views: the host
     /// binds the view-mark table `t`[`VIEW_MARKS`] and the bitmap
@@ -716,6 +717,29 @@ impl HostShader {
         } else {
             let m = (self.heap_domains >> 2) & 3;
             if m != 0 { m } else { 3 }
+        }
+    }
+
+    /// True when the translator recorded exact typed-buffer read/write flags
+    /// (`heap_domains & 0x40`); legacy disk-cache entries return `false`.
+    #[inline]
+    pub fn typed_domains_known(&self) -> bool {
+        (self.heap_domains & 0x40) != 0
+    }
+
+    /// True if this shader may read a typed buffer (`MTLTextureTypeTextureBuffer`).
+    #[inline]
+    pub fn reads_typed_buffer(&self) -> bool {
+        !self.typed_domains_known() || (self.heap_domains & 0x10) != 0
+    }
+
+    /// True if this shader may write a typed buffer UAV (`MTLTextureTypeTextureBuffer`).
+    #[inline]
+    pub fn writes_typed_buffer(&self) -> bool {
+        if self.typed_domains_known() {
+            (self.heap_domains & 0x20) != 0
+        } else {
+            self.heap_writes
         }
     }
 }
