@@ -317,6 +317,12 @@ impl Stream {
     /// to overlap the next pass's Vertex/Mesh tiling with the prior pass's Fragment
     /// stage (`waitForFence:beforeStages:MTLRenderStageFragment`).
     pub(crate) const BARRIER_RENDER_FRAG_ONLY_BIT: u64 = 1u64 << 37;
+    /// Header flag on `Kind::Barrier`: a buffer-scoped barrier whose resource
+    /// overlaps a live typed-buffer (`MTLTextureTypeTextureBuffer`) view.
+    /// Synchronizes buffer cache immediately, flushes texture cache immediately
+    /// only if a typed-buffer UAV wrote in the encoder, and defers texture-cache
+    /// read invalidation until a typed-buffer reader runs.
+    pub(crate) const BARRIER_TYPED_TEX_BIT: u64 = 1u64 << 38;
     #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
@@ -369,6 +375,10 @@ impl Stream {
     pub(crate) const DISPATCH_WRITE_BUF_BIT: u64 = 1u64 << 33;
     pub(crate) const DISPATCH_WRITE_TEX_BIT: u64 = 1u64 << 34;
     pub(crate) const DISPATCH_HAS_WRITE_MASK_BIT: u64 = 1u64 << 35;
+    /// Compute pipeline may read a typed buffer (`MTLTextureTypeTextureBuffer`).
+    pub(crate) const DISPATCH_READ_TYPED_BIT: u64 = 1u64 << 36;
+    /// Compute pipeline may write a typed buffer UAV (`MTLTextureTypeTextureBuffer`).
+    pub(crate) const DISPATCH_WRITE_TYPED_BIT: u64 = 1u64 << 37;
 
     /// A compute dispatch of `pipeline` (its thread-group size `threads`)
     /// with the heaps bound at buffers 0 and 1 and `arguments` at 2.
@@ -447,7 +457,12 @@ impl Stream {
             let old_scope = old & scope_mask;
             let new_scope = flags & scope_mask;
             let scope = if old_scope == new_scope { old_scope } else { 0 };
-            *last = Self::BARRIER_WORD | no_ind | no_comp | rend_hints | scope;
+            let typed = if scope == Self::BARRIER_SCOPE_BUF_ONLY_BIT {
+                (old | flags) & Self::BARRIER_TYPED_TEX_BIT
+            } else {
+                0
+            };
+            *last = Self::BARRIER_WORD | no_ind | no_comp | rend_hints | scope | typed;
         }
     }
 
@@ -1268,6 +1283,17 @@ mod tests {
         s.barrier_scoped(Stream::BARRIER_NO_RENDER_BIT);
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_RENDER_FRAG_ONLY_BIT));
         s.barrier_scoped(0);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
+        // Coalescing buffer-only barriers preserves BARRIER_TYPED_TEX_BIT, while
+        // widening to full scope drops it (since full scope already covers textures).
+        s.fill(7, 0, 16, 0);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT);
+        assert_eq!(
+            s.words().last().copied(),
+            Some(Stream::BARRIER_WORD | Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT)
+        );
+        s.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
     }
 

@@ -116,8 +116,10 @@ pub(crate) struct Lowered {
     /// a table), and whether as unordered access views.
     pub heap: bool,
     pub heap_writes: bool,
-    /// Per-domain bindless `ResourceHeap` access mask:
-    /// bit 0 = buf read, bit 1 = tex read, bit 2 = buf write, bit 3 = tex write.
+    /// Per-domain bindless `ResourceHeap` access mask and typed-buffer flags:
+    /// bit 0 = heap buf read, bit 1 = heap tex read, bit 2 = heap buf write,
+    /// bit 3 = heap tex write, bit 4 = typed-buffer read, bit 5 = typed-buffer write,
+    /// bit 6 = typed-buffer flags known.
     pub heap_domains: u8,
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks"), or reads, or takes 64-bit atomics' locks: binds the bitmap.
@@ -2233,9 +2235,9 @@ impl<'a> Lower<'a> {
             offsets.into_iter().zip(masks).collect()
         };
         let heap_writes_buf =
-            (self.heap_domains & 4) != 0 || (self.heap[1] && self.heap_domains == 0);
+            (self.heap_domains & 4) != 0 || (self.heap[1] && (self.heap_domains & 0xf) == 0);
         let heap_writes_tex =
-            (self.heap_domains & 8) != 0 || (self.heap[1] && self.heap_domains == 0);
+            (self.heap_domains & 8) != 0 || (self.heap[1] && (self.heap_domains & 0xf) == 0);
         self.s.m.read_only_buffers =
             !self.writes_buf_uavs && !self.writes_title_memory && !heap_writes_buf;
         self.s.m.read_only_textures = !self.writes_tex_uavs && !heap_writes_tex;
@@ -2258,7 +2260,7 @@ impl<'a> Lower<'a> {
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
-            heap_domains: self.heap_domains,
+            heap_domains: self.heap_domains | 0x40,
             view_marks: self.s.view_writes.is_some(),
             host_reads: std::mem::take(&mut self.s.host_reads),
             #[cfg(test)]
@@ -6418,24 +6420,36 @@ impl<'a> Lower<'a> {
         } else {
             props
         };
-        if !sampler && props.0 & 0x1000 != 0 {
-            self.uav_handle = true;
-        }
-        // A descriptor from the resource heap itself: the host cannot tell
-        // which slots the program reads, or writes through unordered access,
-        // but DXIL `ResourceProperties` tells us whether it is a buffer or texture.
-        if !sampler && self.is_heap_direct(src) {
+        if !sampler {
             let rk = props.0 & 0xff;
-            let dom = match rk {
-                1..=9 => 2u8,        // Texture1D..CubeArray
-                10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
-                _ => 3u8,
-            };
-            self.heap[0] = true;
-            self.heap_domains |= dom;
             if props.0 & 0x1000 != 0 {
-                self.heap[1] = true;
-                self.heap_domains |= dom << 2;
+                self.uav_handle = true;
+            }
+            // DXIL TypedBuffer (`rk == 10`) lowers to Metal `texture_buffer`,
+            // which goes through Apple Silicon's texture cache rather than the
+            // plain buffer cache. Track typed-buffer accesses across both
+            // bindless heap handles and descriptor-table handles.
+            if rk == 10 {
+                self.heap_domains |= 0x10;
+                if props.0 & 0x1000 != 0 {
+                    self.heap_domains |= 0x20;
+                }
+            }
+            // A descriptor from the resource heap itself: the host cannot tell
+            // which slots the program reads, or writes through unordered access,
+            // but DXIL `ResourceProperties` tells us whether it is a buffer or texture.
+            if self.is_heap_direct(src) {
+                let dom = match rk {
+                    1..=9 => 2u8,        // Texture1D..CubeArray
+                    10..=13 | 16 => 1u8, // TypedBuffer, RawBuffer, StructuredBuffer, CBuffer, RTAS
+                    _ => 3u8,
+                };
+                self.heap[0] = true;
+                self.heap_domains |= dom;
+                if props.0 & 0x1000 != 0 {
+                    self.heap[1] = true;
+                    self.heap_domains |= dom << 2;
+                }
             }
         }
         match src {

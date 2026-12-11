@@ -758,6 +758,7 @@ impl MetalHeap {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let new_shadow = tv.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
+        let new_range = tv.as_ref().and_then(|t| t.shadow.is_none().then_some((t.va, t.len)));
         let old = if let Some(tv) = tv {
             self.typed_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tv)
@@ -781,6 +782,15 @@ impl MetalHeap {
                 live_shadow_sub(&s);
             }
         }
+        let old_range = old.as_ref().and_then(|t| t.shadow.is_none().then_some((t.va, t.len)));
+        if new_range != old_range {
+            if let Some((va, len)) = new_range {
+                live_typed_range_add(va, len);
+            }
+            if let Some((va, len)) = old_range {
+                live_typed_range_sub(va, len);
+            }
+        }
         drop(old);
     }
 
@@ -794,10 +804,12 @@ impl MetalHeap {
         } else {
             None
         };
-        if let Some(tv) = &old
-            && tv.shadow.is_some()
-        {
-            live_shadow_sub(tv);
+        if let Some(tv) = &old {
+            if tv.shadow.is_some() {
+                live_shadow_sub(tv);
+            } else {
+                live_typed_range_sub(tv.va, tv.len);
+            }
         }
         old
     }
@@ -2397,6 +2409,8 @@ impl Drop for MetalHeap {
             for (_, tv) in typed {
                 if tv.shadow.is_some() {
                     live_shadow_sub(&tv);
+                } else {
+                    live_typed_range_sub(tv.va, tv.len);
                 }
             }
         }
@@ -3103,6 +3117,8 @@ pub(crate) struct TypedView {
     view_handle: Handle,
     buf_handle: Handle,
     resource_id: u64,
+    va: u64,
+    len: u64,
     last_used: AtomicU64,
     _slab: Option<Arc<ShadowSlab>>,
     pub(crate) shadow: Option<ShadowSyncInfo>,
@@ -3310,6 +3326,8 @@ pub(crate) fn test_live_shadow(address: u64, dst_buf: Handle) -> Arc<TypedView> 
         view_handle: 0,
         buf_handle: 0,
         resource_id: 0,
+        va: address,
+        len: 64,
         last_used: AtomicU64::new(0),
         _slab: None,
         shadow: Some(ShadowSyncInfo {
@@ -3331,6 +3349,55 @@ pub(crate) fn test_live_shadow(address: u64, dst_buf: Handle) -> Arc<TypedView> 
 
 #[cfg(test)]
 pub(crate) fn test_remove_live_shadow(tv: &TypedView) { live_shadow_sub(tv); }
+
+/// Refcounted virtual-address ranges `[va, va + len)` of all [`TypedView`]s
+/// currently live in any [`MetalHeap`] descriptor slot. Used by buffer
+/// barriers to detect when a buffer is aliased by a `MTLTextureTypeTextureBuffer`
+/// (which accesses memory through Apple Silicon's texture cache) without
+/// widening plain structured/raw buffer barriers to textures.
+static LIVE_TYPED_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
+static LIVE_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn live_typed_range_add(va: u64, len: u64) {
+    if va == 0 || len == 0 {
+        return;
+    }
+    let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    let count = map.entry((va, len)).or_insert(0);
+    if *count == 0 {
+        LIVE_TYPED_COUNT.fetch_add(1, Ordering::Release);
+    }
+    *count = count.saturating_add(1);
+}
+
+fn live_typed_range_sub(va: u64, len: u64) {
+    if va == 0 || len == 0 {
+        return;
+    }
+    let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    if let Some(count) = map.get_mut(&(va, len)) {
+        if *count <= 1 {
+            map.remove(&(va, len));
+            LIVE_TYPED_COUNT.fetch_sub(1, Ordering::Release);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+/// Returns true if any descriptor heap slot currently binds a [`TypedView`]
+/// whose virtual-address span overlaps `[va, va + len)`.
+pub(crate) fn has_live_typed_range(va: u64, len: u64) -> bool {
+    if va == 0 || len == 0 || LIVE_TYPED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = va.saturating_add(len);
+    let guard = LIVE_TYPED_RANGES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return false };
+    map.keys().any(|&(s, l)| va < s.saturating_add(l) && s < end)
+}
 
 impl Drop for TypedView {
     fn drop(&mut self) {
@@ -3457,6 +3524,8 @@ fn shadow_typed_view(
         view_handle: v.handle,
         buf_handle: owned_buf,
         resource_id: v.resource_id,
+        va: address,
+        len: src_bytes,
         last_used: AtomicU64::new(frame),
         _slab: slab,
         shadow,
@@ -3633,6 +3702,8 @@ fn typed_view(
         view_handle: v.handle,
         buf_handle: 0,
         resource_id: v.resource_id,
+        va: address,
+        len: width * bytes,
         last_used: AtomicU64::new(frame),
         _slab: None,
         shadow: None,
@@ -5009,6 +5080,8 @@ mod tests {
             view_handle: 0,
             buf_handle: 0,
             resource_id: 1,
+            va: 0x6000_1000,
+            len: 0x1000,
             last_used: AtomicU64::new(0),
             _slab: None,
             shadow: Some(ShadowSyncInfo {
@@ -5028,6 +5101,8 @@ mod tests {
             view_handle: 0,
             buf_handle: 0,
             resource_id: 2,
+            va: 0x6000_8000,
+            len: 0x1000,
             last_used: AtomicU64::new(0),
             _slab: None,
             shadow: Some(ShadowSyncInfo {
@@ -5072,5 +5147,21 @@ mod tests {
         live_buf_uav_sub(0x6000_1400, 0x800);
         live_shadow_sub(&s1);
         live_shadow_sub(&s2);
+    }
+
+    #[test]
+    fn live_typed_ranges_refcount_and_overlap() {
+        let base = 0x7000_0000_1000u64;
+        assert!(!has_live_typed_range(base, 256));
+        live_typed_range_add(base, 256);
+        live_typed_range_add(base, 256);
+        assert!(has_live_typed_range(base, 64));
+        assert!(has_live_typed_range(base + 200, 128));
+        assert!(!has_live_typed_range(base + 256, 64));
+        assert!(!has_live_typed_range(base - 64, 64));
+        live_typed_range_sub(base, 256);
+        assert!(has_live_typed_range(base, 64), "refcount 2 -> 1 stays live");
+        live_typed_range_sub(base, 256);
+        assert!(!has_live_typed_range(base, 64), "refcount 1 -> 0 clears range");
     }
 }

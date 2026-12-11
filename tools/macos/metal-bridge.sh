@@ -6098,14 +6098,18 @@ static const u64 K_BARRIER_SCOPE_BUF_ONLY = 1ull << 34;
 static const u64 K_BARRIER_NO_COMPUTE = 1ull << 35;
 static const u64 K_BARRIER_NO_RENDER = 1ull << 36;
 static const u64 K_BARRIER_RENDER_FRAG_ONLY = 1ull << 37;
+static const u64 K_BARRIER_TYPED_TEX = 1ull << 38;
 static const u64 K_DISPATCH_NO_IMP_BARRIER = 1ull << 32;
 static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
 static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
+static const u64 K_DISPATCH_READ_TYPED = 1ull << 36;
+static const u64 K_DISPATCH_WRITE_TYPED = 1ull << 37;
 
 static int dispatch_may_write_buffers(u64 header)
 {
-    return !(header & K_DISPATCH_HAS_WRITE_MASK) || (header & K_DISPATCH_WRITE_BUF);
+    return !(header & K_DISPATCH_HAS_WRITE_MASK)
+        || (header & (K_DISPATCH_WRITE_BUF | K_DISPATCH_WRITE_TYPED));
 }
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
