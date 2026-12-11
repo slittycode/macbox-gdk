@@ -886,6 +886,11 @@ impl Metal {
                     msl = %crate::pipeline::metal::direct_msl_stats(),
                     "metal cpu breakdown"
                 );
+                if crate::mac_switches::halves_coalesce() {
+                    // Translations this run made (cache hits add nothing).
+                    let (modules, barriers) = gdk_shader::emit::halves_coalesce_stats();
+                    tracing::info!(frame, modules, barriers, "MACBOX_HALVES_COALESCE: barriers left out by translations so far");
+                }
                 tracing::info!(frame, "{}", p.times.line());
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

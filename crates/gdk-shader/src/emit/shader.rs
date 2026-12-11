@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::BARRIERS))))
     }
 }
 
@@ -724,7 +724,13 @@ impl Shader {
         // code (from staged-copy's `finish_linked`); `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        // Mac (`Options::halves_coalesce`): hand-overs across the halves
+        // meet at shared barriers first, apart from the clean-up's checks
+        // (which compare effects in order on one thread).
+        if self.clean & opt::BARRIERS != 0 {
+            opt::note_coalesced(self.m.coalesce_barriers());
+        }
+        let passes = self.clean & opt::MODULE;
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&self.m));

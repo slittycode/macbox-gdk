@@ -738,9 +738,18 @@ impl Lower<'_> {
         let host_waves = threads.div_ceil(32);
         let i32t = self.s.t.i32;
         let looped = self.lockstep.is_none_or(|l| l.looped[block]);
+        // Mac (`Options::halves_coalesce`): a looped branch gets slots of
+        // its own too, still with the barrier after its loads (the next
+        // round stores there again). No other branch stores to them, so
+        // where another barrier comes on every way from these loads to
+        // that store, that barrier goes (`bitcode::opt::barriers`).
+        let coalesce = self.s.clean & super::super::bitcode::opt::BARRIERS != 0;
         let (slots, need_post_barrier) = if !looped && self.exchange_takes(host_waves * 4) {
             let arr = self.s.m.array(host_waves, i32t);
             (self.s.m.global(&format!("lockstep_{block}"), arr, 3), false)
+        } else if looped && coalesce && self.exchange_takes(host_waves * 4) {
+            let arr = self.s.m.array(host_waves, i32t);
+            (self.s.m.global(&format!("lockstep_{block}"), arr, 3), true)
         } else {
             let g = match self.exchange.lockstep_slots {
                 Some(g) => g,

@@ -716,6 +716,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And hand-overs across the halves at shared barriers
+    // (`MACBOX_HALVES_COALESCE=1`); off, nothing.
+    let key = if options.halves_coalesce {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves coalesce");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -808,6 +818,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         paired_waves: crate::mac_switches::paired_waves(),
         coalesce_read_misses: crate::mac_switches::coalesce_read_misses(),
+        halves_coalesce: crate::mac_switches::halves_coalesce(),
     }
 }
 
@@ -1466,6 +1477,17 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(gdk_shader::emit::Options { coalesce_read_misses: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_coalesce() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { halves_coalesce: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { halves_coalesce: false, ..off })
         );
     }
 

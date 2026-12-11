@@ -354,6 +354,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod walk;
+pub use bitcode::opt::coalesced as halves_coalesce_stats;
 pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
@@ -1109,6 +1110,12 @@ pub struct Options {
     /// alias barriers from inner loops while preserving dynamic page learning
     /// for uncovered wrapped arenas. The shader cache keys on it. Mac.
     pub coalesce_read_misses: bool,
+    /// In halves, consecutive hand-overs across the 32-lane halves of a
+    /// console wave (ballots, lane values, lockstep branch conditions) whose
+    /// stores read nothing the barrier before them orders meet at one group
+    /// barrier instead of one each (`bitcode::opt::barriers`; exact). Off by
+    /// default (`MACBOX_HALVES_COALESCE=1`). The shader cache keys on it. Mac.
+    pub halves_coalesce: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1543,7 +1550,8 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    let coalesce = if options.halves_coalesce { bitcode::opt::BARRIERS } else { 0 };
+    let _clean = shader::CleanScope::new(options.shader_clean | coalesce);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {

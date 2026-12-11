@@ -74,6 +74,7 @@ impl Hasher for FxHasher {
 
 type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+mod barriers;
 #[cfg(test)]
 pub(crate) mod check;
 
@@ -96,6 +97,47 @@ pub const LOADS: u32 = 16;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE;
+/// Mac: consecutive group barriers where only hand-overs across the halves
+/// and arithmetic stand between them meet at one ([`barriers`],
+/// `emit::Options::halves_coalesce`). Not one of [`ALL`]: asked for by its
+/// own switch, and kept apart from the clean-up's checks.
+pub const BARRIERS: u32 = 32;
+
+/// [`BARRIERS`]: modules it changed and barriers it left out, in this
+/// process.
+static COALESCED: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+thread_local! {
+    /// [`BARRIERS`] on this thread: barriers it saw and left out.
+    static COALESCED_HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a module of [`BARRIERS`] that had `seen` barriers and left out
+/// `removed` of them.
+pub(crate) fn note_coalesced((seen, removed): (usize, usize)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if removed > 0 {
+        COALESCED[0].fetch_add(1, Relaxed);
+        COALESCED[1].fetch_add(removed as u64, Relaxed);
+    }
+    COALESCED_HERE.with(|c| {
+        let (s, r) = c.get();
+        c.set((s + seen as u64, r + removed as u64));
+    });
+}
+
+/// [`BARRIERS`] so far in this process: modules changed, barriers left out.
+pub fn coalesced() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COALESCED[0].load(Relaxed), COALESCED[1].load(Relaxed))
+}
+
+/// [`BARRIERS`] so far on this thread: barriers seen, barriers left out.
+#[cfg(test)]
+pub(crate) fn coalesced_here() -> (u64, u64) {
+    COALESCED_HERE.with(std::cell::Cell::get)
+}
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

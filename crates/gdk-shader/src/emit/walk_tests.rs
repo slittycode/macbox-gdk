@@ -1170,6 +1170,74 @@ fn group_skip_preserves_opened_execz_branches_in_lockstep() {
     }
 }
 
+/// With `Options::halves_coalesce` the walked and lockstep programs keep
+/// translating, some meet at fewer barriers (`bitcode::opt::barriers`,
+/// whose own tests run every order of a group's steps), and a program not
+/// in halves translates byte for byte as without it.
+#[test]
+fn halves_coalesce_translates_the_walked_programs_and_leaves_others_alone() {
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container = crate::Container::parse(&empty_dxbc).expect("empty dxbc");
+    // Two counts of the wave in a row: two hand-overs of a half's answer
+    // made of nothing either hands over.
+    let mut two_counts = start();
+    two_counts.extend([ABOVE_40, COUNT, ABOVE_29, sop1(13, 16, VCC), V1_IS_S12]);
+    two_counts.extend(store(1, 0));
+    two_counts.push(S_ENDPGM);
+    let base = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_fast_first: true,
+        halves_group_skip: true,
+        ..Default::default()
+    };
+    let mut left_out = 0;
+    for (label, words) in [
+        ("two_counts", two_counts),
+        ("early_out", behind_an_early_out()),
+        ("in_a_loop", in_a_loop_behind_an_early_out()),
+        ("first_lane", thread_0_reads_its_first_lane()),
+        ("group_branch", under_a_group_branch()),
+    ] {
+        let n = native(&words, 128, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &n).expect("io");
+        let emit = |o| super::emit_with(&container, &n, &p, &st, &io, &res, o);
+        let off = emit(base).unwrap_or_else(|e| panic!("{label} off: {e}"));
+        let before = super::bitcode::opt::coalesced_here();
+        let on = emit(super::Options { halves_coalesce: true, ..base })
+            .unwrap_or_else(|e| panic!("{label} on: {e}"));
+        let after = super::bitcode::opt::coalesced_here();
+        left_out += after.1 - before.1;
+        if after.1 == before.1 {
+            assert_eq!(on.dxil, off.dxil, "{label}: nothing left out, nothing changed");
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut on.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} DXIL validation failed: {e}"));
+        }
+        // Not in halves: the same bytes.
+        let wave32 = super::Options { host_wave32: false, ..base };
+        let off = emit(wave32).unwrap_or_else(|e| panic!("{label} wave64 host: {e}"));
+        let on = emit(super::Options { halves_coalesce: true, ..wave32 }).expect("on");
+        assert_eq!(on.dxil, off.dxil, "{label}: a program not in halves changed");
+    }
+    assert!(left_out > 0, "no barrier left out in any test program");
+}
+
 #[cfg(windows)]
 mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};

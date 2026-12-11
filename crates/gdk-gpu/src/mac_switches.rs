@@ -663,6 +663,23 @@ pub(crate) fn cross_page_reads() -> bool {
     })
 }
 
+/// Whether consecutive hand-overs across the 32-lane halves of a console
+/// wave meet at one group barrier where that is exact
+/// (`gdk_shader::emit::Options::halves_coalesce`): `MACBOX_HALVES_COALESCE=1`,
+/// off by default until measured.
+pub(crate) fn halves_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MACBOX_HALVES_COALESCE").ok().as_deref().map(str::trim), false);
+        if on {
+            tracing::info!(
+                "MACBOX_HALVES_COALESCE=1: consecutive hand-overs across 32-lane halves share one group barrier where only arithmetic separates them"
+            );
+        }
+        on
+    })
+}
+
 /// Whether title-memory read-miss marks are coalesced into a single exit-time
 /// first-miss-wins flush (`gdk_shader::emit::Options::coalesce_read_misses`):
 /// on by default on native Metal (`MACBOX_COALESCE_READ_MISSES=0` disables it).
