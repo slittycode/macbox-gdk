@@ -50,7 +50,7 @@ static NTSTATUS submit(void *p)
         id<MTLCommandBuffer> commands = new_command_buffer(
             target_queue, 0,
             err_info ? [NSString stringWithFormat:@"submit#%llu%s", (unsigned long long)(last_serial + 1), use_compute ? ":compute" : ""] : nil);
-        if (use_compute && last_upload_serial > done_contiguous) {
+        if (use_compute && last_upload_serial > completed_serial()) {
             [commands encodeWaitForEvent:event value:last_upload_serial];
         }
         NSMutableArray *cb_retain = nil;
@@ -2776,7 +2776,8 @@ static NTSTATUS wait_serial(void *p)
         }
         pthread_mutex_lock(&submit_lock);
         u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
-        u64 c_target = a->serial < last_compute_serial ? a->serial : last_compute_serial;
+        u64 compute_at_wait = last_compute_serial;
+        u64 c_target = a->serial < compute_at_wait ? a->serial : compute_at_wait;
         pthread_mutex_unlock(&submit_lock);
         if (d_target > 0) {
             [event waitUntilSignaledValue:d_target timeoutMS:a->timeout_ms];
@@ -2788,7 +2789,7 @@ static NTSTATUS wait_serial(void *p)
         u64 cur = done_contiguous;
         os_unfair_lock_unlock(&done_lock);
         u64 ev_val = event.signaledValue;
-        a->done = (last_compute_serial > 0) ? cur : (cur > ev_val ? cur : ev_val);
+        a->done = (compute_at_wait > 0) ? cur : (cur > ev_val ? cur : ev_val);
     }
     return 0;
 }
