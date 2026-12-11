@@ -58,6 +58,8 @@ static NTSTATUS submit(void *p)
         int cpd_has_sample = 0, bpd_has_sample = 0;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
+        u64 saved_rt_event_waited = 0;
+        int rt_event_waited_advanced = 0;
         NSMutableArray<id<MTLBuffer>> *detile_keep = nil;
         id<MTLResidencySet> detile_overflow = nil;
         int detile_overflow_requested = 0;
@@ -98,6 +100,8 @@ static NTSTATUS submit(void *p)
                 u64 rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
                 if (rt_cur > rt_waited) {
                     [commands encodeWaitForEvent:rt_event value:rt_cur];
+                    saved_rt_event_waited = rt_waited;
+                    rt_event_waited_advanced = 1;
                     atomic_store_explicit(&rt_event_waited, rt_cur, memory_order_release);
                 }
             } else if (rt_cur > 0 && rt_event.signaledValue < rt_cur) {
@@ -3429,6 +3433,9 @@ static NTSTATUS submit(void *p)
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+                if (rt_event_waited_advanced) {
+                    atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
+                }
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
@@ -3702,6 +3709,9 @@ static NTSTATUS submit(void *p)
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+                if (rt_event_waited_advanced) {
+                    atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
+                }
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
@@ -4819,6 +4829,14 @@ static NTSTATUS rt_build(void *p)
                 [cb waitUntilCompleted];
                 if (cb.status == MTLCommandBufferStatusError) {
                     gpu_error(cb.error);
+                    for (u64 i = 0; i < a->count; i++) {
+                        if (jobs[i].dst_handle) {
+                            id<MTLAccelerationStructure> d = (__bridge_transfer id<MTLAccelerationStructure>)(void *)(uintptr_t)jobs[i].dst_handle;
+                            unmake_resident(d);
+                            jobs[i].dst_handle = 0;
+                            jobs[i].ok = 0;
+                        }
+                    }
                     return 0;
                 }
             }
@@ -4834,7 +4852,8 @@ static NTSTATUS rt_build(void *p)
             NSMutableArray *descs = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
             NSMutableArray *asses = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
             uint8_t *refits = calloc((size_t)a->count, 1);
-            if (!refits) return 0;
+            uint8_t *created = calloc((size_t)a->count, 1);
+            if (!refits || !created) { free(refits); free(created); return 0; }
             u64 max_scratch = 256;
             int any_dynamic = 0;
             int any_new = 0;
@@ -4859,6 +4878,7 @@ static NTSTATUS rt_build(void *p)
                     if (!as) continue;
                     make_resident_rt(as);
                     any_new = 1;
+                    created[i] = 1;
                     jobs[i].handle = (u64)(uintptr_t)(__bridge_retained void *)as;
                 }
                 jobs[i].gpu_resource_id = as.gpuResourceID._impl;
@@ -4871,12 +4891,22 @@ static NTSTATUS rt_build(void *p)
                 [asses addObject:as];
             }
             if (valid_n == 0) {
+                free(created);
                 free(refits);
                 return 0;
             }
             if (any_new) commit_residency_rt();
             id<MTLBuffer> scratch = ensure_rt_scratch(0, max_scratch);
             if (!scratch) {
+                for (u64 i = 0; i < a->count; i++) {
+                    if (created[i] && jobs[i].handle) {
+                        id<MTLAccelerationStructure> d = (__bridge_transfer id<MTLAccelerationStructure>)(void *)(uintptr_t)jobs[i].handle;
+                        unmake_resident(d);
+                        jobs[i].handle = 0;
+                        jobs[i].ok = 0;
+                    }
+                }
+                free(created);
                 free(refits);
                 return 0;
             }
@@ -4928,9 +4958,19 @@ static NTSTATUS rt_build(void *p)
                 [cb waitUntilCompleted];
                 if (cb.status == MTLCommandBufferStatusError) {
                     gpu_error(cb.error);
+                    for (u64 i = 0; i < a->count; i++) {
+                        if (created[i] && jobs[i].handle) {
+                            id<MTLAccelerationStructure> d = (__bridge_transfer id<MTLAccelerationStructure>)(void *)(uintptr_t)jobs[i].handle;
+                            unmake_resident(d);
+                            jobs[i].handle = 0;
+                            jobs[i].ok = 0;
+                        }
+                    }
+                    free(created);
                     return 0;
                 }
             }
+            free(created);
             a->ok = 1;
             return 0;
         }
