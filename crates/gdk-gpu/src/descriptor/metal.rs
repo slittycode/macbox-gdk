@@ -3684,8 +3684,19 @@ mod tests {
     #[cfg(macbox_dxc_metal)]
     #[test]
     fn typed_buffer_views_read_and_write_in_their_format() {
+        check_typed_buffer_format(false);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn srgb_typed_buffer_view_decodes_colors() {
+        check_typed_buffer_format(true);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    fn check_typed_buffer_format(srgb: bool) {
         use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-        let name = "typed_buffer_views_read_and_write_in_their_format";
+        let name = if srgb { "srgb_typed_buffer_view_decodes_colors" } else { "typed_buffer_views_read_and_write_in_their_format" };
         let Some(m) = crate::metal::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;
@@ -3718,9 +3729,9 @@ mod tests {
             // SAFETY: inside `data`.
             unsafe { ((data + (4 + k) * 4) as *mut [u8; 4]).write([k as u8, 2 * k as u8, 3 * k as u8, 255]) };
         }
-        // An RGBA8_UNORM SRV of 64 elements from element 4; an R32_UINT UAV of 64.
+        // An RGBA8 (linear or sRGB) SRV of 64 elements from element 4; an R32_UINT UAV of 64.
         let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[4], srv[6]) = (28, 1, 4, 64);
+        (srv[0], srv[1], srv[4], srv[6]) = (if srgb { 29 } else { 28 }, 1, 4, 64);
         let mut uav_desc = [0u32; 10];
         (uav_desc[0], uav_desc[1], uav_desc[4]) = (42, 1, 64);
         let entries = [
@@ -3742,7 +3753,16 @@ mod tests {
         // SAFETY: the outputs' first words; the GPU is done.
         let (floats, words) = unsafe { (std::slice::from_raw_parts(out as *const f32, 64), std::slice::from_raw_parts(uav as *const u32, 16)) };
         for k in 0..16 {
-            let want = [k as f32 / 255.0, 2.0 * k as f32 / 255.0, 3.0 * k as f32 / 255.0, 1.0];
+            let decode = |x: f32| {
+                if !srgb {
+                    x
+                } else if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let want = [decode(k as f32 / 255.0), decode(2.0 * k as f32 / 255.0), decode(3.0 * k as f32 / 255.0), 1.0];
             for (j, w) in want.iter().enumerate() {
                 assert!((floats[k * 4 + j] - w).abs() < 1e-3, "texel {k} channel {j}: {} for {w}", floats[k * 4 + j]);
             }
