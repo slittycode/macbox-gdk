@@ -387,6 +387,54 @@ fn shader_override_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// Where translated compute shaders are written (`MACBOX_SHADER_DUMP_DIR`, a
+/// directory outside the repository), in the override directory's format: so
+/// one can be edited and placed in `MACBOX_SHADER_OVERRIDE_DIR` to measure a
+/// change to that shader alone.
+fn shader_dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("MACBOX_SHADER_DUMP_DIR").filter(|v| !v.is_empty())?);
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                tracing::info!(dir = %dir.display(), "metal: writing translated compute shaders (MACBOX_SHADER_DUMP_DIR)");
+                Some(dir)
+            }
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "metal: MACBOX_SHADER_DUMP_DIR cannot be created; nothing is written");
+                None
+            }
+        }
+    })
+    .as_deref()
+}
+
+/// The files `dump_compute` writes for a shader: `<hash>.dxil`, the container
+/// the pipeline is made from, and `<hash>.metal`, the translator's MSL (when
+/// it made one) after a `// threads: X,Y,Z` line the override loader reads.
+fn dump_files(hash: &str, container: &[u8], msl: Option<&(String, [u32; 3])>) -> Vec<(String, Vec<u8>)> {
+    let mut files = vec![(format!("{hash}.dxil"), container.to_vec())];
+    if let Some((src, [x, y, z])) = msl {
+        files.push((format!("{hash}.metal"), format!("// threads: {x},{y},{z}\n{src}").into_bytes()));
+    }
+    files
+}
+
+/// Writes a compute shader to `MACBOX_SHADER_DUMP_DIR` once: files already
+/// there (an earlier run's, or one being edited) are left as they are.
+fn dump_compute(hash: &str, container: &[u8], msl: Option<&(String, [u32; 3])>) {
+    let Some(dir) = shader_dump_dir() else { return };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    for (name, bytes) in dump_files(hash, container, msl) {
+        let path = dir.join(name);
+        if !path.exists() && let Err(e) = std::fs::write(&path, bytes) {
+            tracing::warn!(path = %path.display(), error = %e, "metal: a translated shader could not be written");
+        }
+    }
+}
+
 fn parse_msl_threads_hint(src: &str, fallback: [u64; 3]) -> [u64; 3] {
     let Some(first) = src.lines().next() else {
         return fallback;
@@ -676,6 +724,7 @@ impl MetalPipeline {
                 .msl
                 .as_ref()
                 .map_or([64, 1, 1], |(_, t)| t.map(u64::from));
+            dump_compute(&cs.hash, &c, host[0].0.msl.as_ref());
             let external = load_compute_override(m, &cs.hash, default_threads, checked);
             let direct = if external.is_none() && direct_msl_on() && !checked {
                 if let Some((msl, threads)) = host[0].0.msl.as_ref() {
@@ -826,6 +875,20 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dump is what the override loader reads back: the container as
+    /// `.dxil`, the MSL as `.metal` after the threads line it parses.
+    #[test]
+    fn dumped_files_are_the_override_format() {
+        let msl = ("kernel void k() {}".to_owned(), [8, 4, 1]);
+        let files = dump_files("0123456789abcdef", b"DXBC", Some(&msl));
+        assert_eq!(files[0], ("0123456789abcdef.dxil".to_owned(), b"DXBC".to_vec()));
+        assert_eq!(files[1].0, "0123456789abcdef.metal");
+        let src = String::from_utf8(files[1].1.clone()).unwrap();
+        assert_eq!(parse_msl_threads_hint(&src, [64, 1, 1]), [8, 4, 1]);
+        assert!(src.ends_with("kernel void k() {}"));
+        assert_eq!(dump_files("0123456789abcdef", b"DXBC", None).len(), 1, "no MSL: the container alone");
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {
