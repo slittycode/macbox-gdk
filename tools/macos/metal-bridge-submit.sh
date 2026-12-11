@@ -62,6 +62,7 @@ static NTSTATUS submit(void *p)
         int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
+        NSMutableArray *cb_unresident = nil;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -2722,10 +2723,17 @@ static NTSTATUS submit(void *p)
                     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     tmp_t = [device newTextureWithDescriptor:td];
                     if (!tmp_t) break;
+                    make_resident(tmp_t);
+                    commit_residency_added_now();
+                    if (!cb_unresident) cb_unresident = [NSMutableArray new];
+                    [cb_unresident addObject:tmp_t];
                     blit_src = tmp_t;
                     if (dst_t.pixelFormat != fmt) {
                         id<MTLTexture> v = [tmp_t newTextureViewWithPixelFormat:dst_t.pixelFormat];
                         if (!v) break;
+                        make_resident(v);
+                        commit_residency_added_now();
+                        [cb_unresident addObject:v];
                         blit_src = v;
                     }
                     if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -2857,6 +2865,7 @@ static NTSTATUS submit(void *p)
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             free(gprof_recs); gprof_recs = NULL;
             if (gprof_slot >= 0) { atomic_store(&gprof_ring_busy[gprof_slot], 0); gprof_slot = -1; }
             gprof_handed_off = 1;
@@ -2955,6 +2964,7 @@ static NTSTATUS submit(void *p)
             (void)detile_keep;
             if (detile_overflow) [detile_overflow endResidency];
             (void)cb_retain;
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             if (done.status == MTLCommandBufferStatusError) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
@@ -3067,6 +3077,7 @@ static NTSTATUS submit(void *p)
         }];
         if (gpu_dead()) {
             if (detile_overflow_requested) [detile_overflow endResidency];
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             mark_serial_done(serial);
             pthread_mutex_unlock(&submit_lock);
             a->serial = serial;
@@ -3120,6 +3131,7 @@ static NTSTATUS submit(void *p)
             }
             if (clamped_at) { free(clamped_at); clamped_at = NULL; }
             if (rect_offs) { free(rect_offs); rect_offs = NULL; }
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             a->bad = dbg_at;
             a->ok = 0;
             a->serial = 0xDEAD000200000000ull
@@ -3342,6 +3354,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
         k++;
     }
+    int new_tex_heap = 0;
     if (!t) {
         prune_heap_pool_locked(pool, is_rt ? 1 : (is_small ? 1 : 2), is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -3356,6 +3369,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
+            new_tex_heap = 1;
             if (is_rt) {
                 atomic_fetch_add(&res_rh_cnt, 1);
                 atomic_fetch_add(&res_rh_bytes, (u64)h.allocatedSize);
@@ -3368,6 +3382,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+    if (new_tex_heap) commit_residency_added_now();
     return t;
 }
 
@@ -3446,6 +3461,7 @@ static NTSTATUS make_texture(void *p)
         if (!t) return 0;
         if (!pooled) {
             make_resident(t);
+            commit_residency_added_now();
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
@@ -3602,6 +3618,9 @@ static NTSTATUS make_buffer_view(void *p)
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         }
         if (!t) return 0;
+        // An argument buffer names the typed buffer view itself by resource ID.
+        make_resident(t);
+        commit_residency_added_now();
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -3659,6 +3678,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                     k++;
                 }
+                int new_buf_heap = 0;
                 if (!b) {
                     prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -3670,6 +3690,7 @@ static NTSTATUS make_buffer(void *p)
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);
+                        new_buf_heap = 1;
                         atomic_fetch_add(&res_bh_cnt, 1);
                         atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
                         [buf_heaps addObject:h];
@@ -3681,6 +3702,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 os_unfair_lock_unlock(&buf_heap_lock);
+                if (new_buf_heap) commit_residency_added_now();
             }
         }
         if (pooled) {
@@ -3693,6 +3715,7 @@ static NTSTATUS make_buffer(void *p)
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
             make_resident(b);
+            commit_residency_added_now();
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
@@ -4586,6 +4609,7 @@ static NTSTATUS set_residency(void *p)
     if (!b) return 0;
     if (a->resident) {
         make_resident_wrap(b);
+        commit_residency_recent_now();
     } else {
         unmake_resident_wrap(b);
         os_unfair_lock_lock(&residency_lock);
