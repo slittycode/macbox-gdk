@@ -2523,7 +2523,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
-fn wait_for_gpu() {
+pub(crate) fn wait_for_gpu() {
     wait_for_serial(super::queue::pending_token());
 }
 

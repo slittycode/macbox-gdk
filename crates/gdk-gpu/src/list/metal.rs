@@ -1584,10 +1584,11 @@ impl Recording {
             return;
         }
         let key = Arc::as_ptr(t) as usize;
-        let copy = match self.twin_uses.entry(key) {
+        let (copy, seg_first, seg_late, seg_last) = match self.twin_uses.entry(key) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(TwinUse { depth: t.clone(), first: side, late: None, last: writes.then_some(side) });
-                None
+                let last = writes.then_some(side);
+                e.insert(TwinUse { depth: t.clone(), first: side, late: None, last });
+                (None, side, None, last)
             }
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 let u = e.get_mut();
@@ -1606,9 +1607,15 @@ impl Recording {
                 if writes {
                     u.last = Some(side);
                 }
-                copy
+                (copy, u.first, u.late, u.last)
             }
         };
+        if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(t) {
+            crate::snap::trace_shadow(format!(
+                "use_twin h={:#x} {}x{}x{} side={} wr={} copy={:?} first={} late={:?} last={:?}",
+                t.handle, t.width, t.height, t.depth_or_layers, side, writes, copy, seg_first, seg_late, seg_last
+            ));
+        }
         if let Some(to_depth) = copy {
             self.end_pass();
             if t.record_twin_sync(to_depth, &mut self.current.stream) {
@@ -2178,6 +2185,13 @@ impl Recording {
                 a.texture = v.handle;
                 a.slice = 0;
             }
+            if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(&t) {
+                let pipe_label = crate::pipeline::stage_label(self.pipeline as This);
+                crate::snap::trace_shadow(format!(
+                    "pass_dsv h={:#x} {}x{}x{} k={} d_load={} d_store={} dval={:.4} sl={}+{} pipe={pipe_label}",
+                    t.handle, t.width, t.height, t.depth_or_layers, t.kind, d_load, a.store, dval, orig_slice, layers
+                ));
+            }
             self.current.keep.push(t);
             let d = Attachment { load: d_load, ..a };
             let s = Attachment { load: s_load, ..a };
@@ -2526,6 +2540,12 @@ pub(crate) fn discard_resource(this: This, resource: This) {
     let Some(t) = crate::metal::texture::texture(resource) else {
         return;
     };
+    if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(&t) {
+        crate::snap::trace_shadow(format!(
+            "discard h={:#x} {}x{}x{} whole=true",
+            t.handle, t.width, t.height, t.depth_or_layers
+        ));
+    }
     with_state(this, |r| {
         if !r.open_pass_uses_handle(t.handle) {
             r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
@@ -2775,8 +2795,11 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None))).is_some() {
+            if rects > 0 && instances > 0
+                && let Some(p) = r.bind_draw_rects(Some((rects, first, None)))
+            {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+                r.snap_after_call(p, "draw_rect", u64::from(instances));
             }
             return;
         }
@@ -2786,11 +2809,12 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
             }
+            r.snap_after_call(p, "draw", u64::from(instances));
         }
     });
 }
@@ -2809,9 +2833,10 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 let wide = idx_fmt == 42;
                 let skip = u64::from(first) * if wide { 4 } else { 2 };
                 if skip < u64::from(idx_size)
-                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base))))).is_some()
+                    && let Some(p) = r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))))
                 {
                     r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+                    r.snap_after_call(p, "draw_idx_rect", u64::from(instances));
                 }
             }
             return;
@@ -2827,7 +2852,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -2843,6 +2868,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                 }
             }
+            r.snap_after_call(p, "draw_idx", u64::from(instances));
         }
     });
 }
@@ -2852,6 +2878,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
+            r.snap_after_call(p, "mesh", u64::from(x) * u64::from(y) * u64::from(z));
         }
     });
 }
@@ -2991,6 +3018,313 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     true
 }
 
+impl Recording {
+    fn snap_after_call(&mut self, p: &crate::pipeline::metal::MetalPipeline, kind_tag: &'static str, work: u64) {
+        if !crate::snap::capturing() {
+            return;
+        }
+        if !p.compute && self.colors.iter().all(|c| c.is_none()) && crate::snap::capture_shadows() {
+            if let Some(rec) = self.depth.as_ref()
+                && let Some(t) = crate::metal::texture::texture(rec.resource)
+                && (t.console_format == 53 || (t.width == t.height && (64..=2048).contains(&t.width)))
+            {
+                let h = crate::pipeline::all_stage_hashes(self.pipeline as This).first().map_or(0, |&(_, h)| h);
+                let label = crate::pipeline::stage_label(self.pipeline as This);
+                if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(&t) {
+                    let vp = self.viewports.first().copied().unwrap_or([0.0; 6]);
+                    let (vp_x, vp_y, vp_w, vp_h) = (
+                        vp[0].max(0.0) as u32,
+                        vp[1].max(0.0) as u32,
+                        vp[2].max(0.0) as u32,
+                        vp[3].max(0.0) as u32,
+                    );
+                    let topo = self.topology;
+                    crate::snap::trace_shadow_draw(t.handle, h, vp_w, vp_h, || {
+                        format!(
+                            "draw_dsv h={:#x} {}x{}x{} kind={kind_tag} topo={topo} work={work} vp={vp_w}x{vp_h}+{vp_x},{vp_y} pipe={h:016x}({label})",
+                            t.handle, t.width, t.height, t.depth_or_layers
+                        )
+                    });
+                }
+                crate::snap::note_metal_shadow_dsv(t, h, &label, work);
+            }
+        }
+        let trace_shadow = crate::snap::trace_shadow_on();
+        let trace_rg11 = crate::snap::trace_rg11_on();
+        if p.compute
+            && (trace_shadow || trace_rg11)
+            && let Some((start, end, step, twin)) = self.heap_spans[0]
+            && step > 0
+        {
+            let pipe_hash = crate::pipeline::all_stage_hashes(self.pipeline as This).first().map_or(0, |&(_, h)| h);
+            let pipe_label = crate::pipeline::stage_label(self.pipeline as This);
+            let max_slots = twin.count();
+            let mut candidates: Vec<(u32, u64, bool, u8, u32)> = Vec::new();
+            if let Some((shader, _)) = p.stages.first()
+                && let Some(tr) = shader.translated()
+            {
+                for u in tr.used.iter().filter(|u| u.root == RootType::Table) {
+                    if let Some(&Root::Table(h)) = self.roots[1].get(usize::from(u.slot)) {
+                        let at = h + u64::from(u.table_offset_dwords) * 4;
+                        if at >= start && at < end {
+                            let slot_idx = ((at - start) / step) as u32;
+                            if !candidates.iter().any(|c| c.0 == slot_idx) {
+                                candidates.push((slot_idx, at, true, u.slot, u.table_offset_dwords));
+                            }
+                        }
+                    }
+                }
+            }
+            for (ri, r) in self.roots[1].iter().enumerate() {
+                if let Root::Table(h) = *r
+                    && h >= start
+                    && h < end
+                {
+                    let base = ((h - start) / step) as u32;
+                    let end_i = base.saturating_add(12).min(max_slots);
+                    for idx in base..end_i {
+                        if !candidates.iter().any(|c| c.0 == idx) {
+                            candidates.push((idx, start + u64::from(idx) * step, false, ri as u8, (idx - base) * 8));
+                        }
+                    }
+                }
+            }
+            let mut rf_to_download: Vec<(u32, Arc<MetalTexture>)> = Vec::new();
+            for (slot_idx, handle, in_used, root_slot, off_dw) in candidates {
+                let Some(v) = crate::descriptor::view(handle) else {
+                    continue;
+                };
+                let placed = crate::descriptor::host::placed_texture(&v);
+                let (is_uav, res, desc) = match placed.as_ref().unwrap_or(&*v) {
+                    crate::descriptor::View::Shader(res, desc) => (false, *res, *desc),
+                    crate::descriptor::View::Unordered(res, _, desc) => (true, *res, *desc),
+                    _ => continue,
+                };
+                let Some(t) = crate::metal::texture::texture(res as This) else {
+                    continue;
+                };
+                if trace_shadow && crate::snap::is_traced_shadow(&t) {
+                    let (desc_fmt, desc_dim, first_sl, sl_cnt) = match desc {
+                        None => (0u32, 4u32, 0u32, 1u32),
+                        Some(d) => {
+                            let (fsl, sc) = if is_uav {
+                                match d[1] {
+                                    3 | 5 => (d[3], d[4]),
+                                    _ => (0, 1),
+                                }
+                            } else {
+                                match d[1] {
+                                    3 | 5 => (d[6], d[7]),
+                                    _ => (0, 1),
+                                }
+                            };
+                            (d[0], d[1], fsl, sc)
+                        }
+                    };
+                    let view_k = match desc_dim {
+                        2 | 4 => 2,
+                        3 | 5 => 3,
+                        _ => t.kind,
+                    };
+                    let (_, view_id, _, _) = twin.inspect_slot_entry(slot_idx);
+                    let depth_at = twin.depth_at(slot_idx).is_some();
+                    let twin_newer = t.twin_newer().map(|n| n.load(Ordering::Relaxed));
+                    crate::snap::trace_shadow(format!(
+                        "cs_shadow pipe={pipe_hash:016x}({pipe_label}) kind={kind_tag} work={work} slot={slot_idx} root={root_slot} off_dw={off_dw} in_used={in_used} uav={is_uav} h={:#x} {}x{}x{} tex_k={} desc_dim={} desc_fmt={} sl={}+{} view_k={} depth_at={} twin_newer={twin_newer:?} view_id={view_id:#x}",
+                        t.handle, t.width, t.height, t.depth_or_layers, t.kind, desc_dim, desc_fmt, first_sl, sl_cnt, view_k, depth_at
+                    ));
+                }
+                if trace_rg11
+                    && t.format == format::mtl::RG11B10_FLOAT
+                    && (t.kind == crate::metal::texture::kind::TWO || t.kind == crate::metal::texture::kind::TWO_ARRAY)
+                    && t.width >= 480
+                    && t.height >= 270
+                    && (in_used || (is_uav && t.width <= 1280 && t.height <= 720))
+                {
+                    crate::snap::trace_pass(format!(
+                        "{}_rg11 pipe={pipe_hash:016x}({pipe_label}) kind={kind_tag} work={work} h={:#x} res={res:#x} {}x{}x{} root={root_slot} off_dw={off_dw} slot={slot_idx} in_used={in_used}",
+                        if is_uav { "uav" } else { "srv" },
+                        t.handle,
+                        t.width,
+                        t.height,
+                        t.depth_or_layers
+                    ));
+                    if is_uav
+                        && t.width <= 1280
+                        && t.height <= 720
+                        && !rf_to_download.iter().any(|(_, ex)| ex.handle == t.handle)
+                    {
+                        rf_to_download.push((slot_idx, t));
+                    }
+                }
+            }
+            for (slot_idx, t) in rf_to_download {
+                if let Some(ord) = crate::snap::claim_rf_download(pipe_hash, t.handle) {
+                    if crate::snap::enqueue_metal_tex_download(
+                        &mut self.current.stream,
+                        &t,
+                        ord,
+                        pipe_hash,
+                        &pipe_label,
+                        format!("rf-s{slot_idx}"),
+                        false,
+                    ) {
+                        self.current.keep.push(t);
+                    }
+                }
+            }
+        }
+        let Some((pipe_hash, pipe_label)) = crate::snap::match_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let roots_i = usize::from(p.compute);
+        if crate::snap::trace_used_on()
+            && crate::snap::claim_used_pipe_log(pipe_hash)
+            && let Some((start, end, step, _)) = self.heap_spans[0]
+            && step > 0
+        {
+            for (shader, _) in &p.stages {
+                if let Some(tr) = shader.translated() {
+                    for u in tr.used.iter().filter(|u| u.root == RootType::Table) {
+                        if let Some(&Root::Table(h)) = self.roots[roots_i].get(usize::from(u.slot)) {
+                            let at = h + u64::from(u.table_offset_dwords) * 4;
+                            if at >= start && at < end {
+                                let idx = ((at - start) / step) as u32;
+                                if let Some(v) = crate::descriptor::view(at) {
+                                    let placed = crate::descriptor::host::placed_texture(&v);
+                                    let (kind_s, res) = match placed.as_ref().unwrap_or(&*v) {
+                                        crate::descriptor::View::Shader(res, _) => ("SRV", *res),
+                                        crate::descriptor::View::Unordered(res, _, _) => ("UAV", *res),
+                                        _ => continue,
+                                    };
+                                    if let Some(t) = crate::metal::texture::texture(res as This) {
+                                        crate::snap::trace_pass(format!(
+                                            "used_tex pipe={pipe_hash:016x}({pipe_label}) st={} k={kind_s} root={} off_dw={} slot={idx} h={:#x} {}x{}x{} f={} mtl_f={}",
+                                            shader.stage,
+                                            u.slot,
+                                            u.table_offset_dwords,
+                                            t.handle,
+                                            t.width,
+                                            t.height,
+                                            t.depth_or_layers,
+                                            t.console_format,
+                                            t.format
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut slot_handles: Vec<(u32, u64)> = Vec::new();
+        if let Some((start, end, step, twin)) = self.heap_spans[0]
+            && step > 0
+        {
+            let max_slots = twin.count();
+            for r in &self.roots[roots_i] {
+                match r {
+                    Root::Table(handle) if *handle >= start && *handle < end => {
+                        let base = ((*handle - start) / step) as u32;
+                        let end_i = base.saturating_add(24).min(max_slots);
+                        for idx in base..end_i {
+                            slot_handles.push((idx, start + u64::from(idx) * step));
+                        }
+                    }
+                    Root::Constants(vals) => {
+                        for &w in vals {
+                            if w > 0 && w < max_slots {
+                                slot_handles.push((w, start + u64::from(w) * step));
+                            }
+                            if w >= 32 && (w & 31) == 0 {
+                                let base = w >> 5;
+                                if base < max_slots {
+                                    for idx in base..base.saturating_add(12).min(max_slots) {
+                                        slot_handles.push((idx, start + u64::from(idx) * step));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut bufs: Vec<(u32, u64, u64)> = Vec::new();
+        let mut texes: Vec<(u32, Arc<MetalTexture>)> = Vec::new();
+        for (slot_idx, handle) in slot_handles {
+            let Some(v) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let placed = crate::descriptor::host::placed_texture(&v);
+            match placed.as_ref().unwrap_or(&*v) {
+                crate::descriptor::View::Unordered(res, _, desc) => {
+                    if let Some((at, len)) = crate::resource::buffer_bytes(*res as This) {
+                        let (off, sz) = desc.as_ref().map_or((0, len), |d| {
+                            crate::descriptor::metal::buffer_range(d, true, len)
+                        });
+                        bufs.push((slot_idx, (at as u64).saturating_add(off), sz));
+                    } else if let Some(t) = crate::metal::texture::texture(*res as This)
+                        && !format::has_depth(t.format)
+                        && !texes.iter().any(|(_, existing)| existing.handle == t.handle)
+                    {
+                        texes.push((slot_idx, t));
+                    }
+                }
+                crate::descriptor::View::Placed(true, res, desc) if res[0] == 1 => {
+                    let at = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                    let len = u64::from(res[4]) | (u64::from(res[5]) << 32);
+                    let d10: Option<[u32; 10]> = desc[..10].try_into().ok();
+                    let (off, sz) = d10.as_ref().map_or((0, len), |d| {
+                        crate::descriptor::metal::buffer_range(d, true, len)
+                    });
+                    bufs.push((slot_idx, at.saturating_add(off), sz));
+                }
+                _ => {}
+            }
+        }
+        let ord = crate::snap::note_metal_call_and_bufs(pipe_hash, &pipe_label, kind_tag, work, &bufs);
+        let rt0 = if !p.compute {
+            self.colors
+                .first()
+                .and_then(|c| c.as_ref())
+                .and_then(|rec| crate::metal::texture::texture(rec.resource))
+        } else {
+            None
+        };
+        if !texes.is_empty() || rt0.is_some() {
+            self.end_pass();
+        }
+        for (slot_idx, t) in texes {
+            if crate::snap::enqueue_metal_tex_download(
+                &mut self.current.stream,
+                &t,
+                ord,
+                pipe_hash,
+                &pipe_label,
+                format!("uav-s{slot_idx}"),
+                false,
+            ) {
+                self.current.keep.push(t);
+            }
+        }
+        if let Some(t) = rt0 {
+            if crate::snap::enqueue_metal_tex_download(
+                &mut self.current.stream,
+                &t,
+                ord,
+                pipe_hash,
+                &pipe_label,
+                "rt0".to_owned(),
+                true,
+            ) {
+                self.current.keep.push(t);
+            }
+        }
+    }
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
         if held_back(r.pipeline as This) {
@@ -3030,6 +3364,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
+        r.snap_after_call(p, "disp", u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]));
     });
 }
 
@@ -3149,6 +3484,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
+            if let Some(ref t) = tex
+                && format::has_depth(t.format)
+                && crate::snap::trace_shadow_on()
+                && crate::snap::is_traced_shadow(t)
+            {
+                crate::snap::trace_shadow(format!(
+                    "bar_leg h={:#x} {}x{}x{} bef={before:#x} aft={after:#x} bu={before_uav} au={after_uav} has_tw={}",
+                    t.handle, t.width, t.height, t.depth_or_layers, t.twin_newer().is_some()
+                ));
+            }
             if before_uav != after_uav
                 && let Some(t) = tex
                 && format::has_depth(t.format)
@@ -3477,6 +3822,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     let tex = crate::metal::texture::texture(tb.resource);
                     let before_uav = tb.access_before & ACCESS_UAV != 0;
                     let after_uav = tb.access_after & ACCESS_UAV != 0;
+                    if let Some(ref t) = tex
+                        && format::has_depth(t.format)
+                        && crate::snap::trace_shadow_on()
+                        && crate::snap::is_traced_shadow(t)
+                    {
+                        crate::snap::trace_shadow(format!(
+                            "bar_enh h={:#x} {}x{}x{} lb={} la={} ab={:#x} aa={:#x} fl={:#x} bu={before_uav} au={after_uav} has_tw={}",
+                            t.handle, t.width, t.height, t.depth_or_layers,
+                            tb.layout_before, tb.layout_after, tb.access_before, tb.access_after, tb.flags,
+                            t.twin_newer().is_some()
+                        ));
+                    }
                     if before_uav != after_uav
                         && let Some(t) = tex
                         && format::has_depth(t.format)
@@ -3833,6 +4190,13 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                 r.end_pass();
             }
             r.use_depth_twin(&t, crate::metal::texture::DEPTH, true);
+            if crate::snap::trace_shadow_on() && crate::snap::is_traced_shadow(&t) {
+                let tw = t.twin_newer().map(|n| n.load(Ordering::Relaxed));
+                crate::snap::trace_shadow(format!(
+                    "clear_dsv h={:#x} res={:#x} {}x{}x{} k={} flags={flags:#x} dval={depth:.4} sl={}+{} twin_newer={tw:?}",
+                    t.handle, record.resource as usize, t.width, t.height, t.depth_or_layers, t.kind, a.slice, slice_count
+                ));
+            }
             // Merge with an existing pending clear on the exact same DSV subresource
             // (e.g. separate depth clear followed by stencil clear).
             if let Some(prev) = r.pending_clears.iter_mut().find(|c| {
@@ -3997,6 +4361,7 @@ impl Recording {
             self.current.stream.fix_bytes(&arg_fixes);
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
+            self.snap_after_call(p, "ind_cs", u64::from(max));
             return true;
         }
         self.prepare_render_indirect();
@@ -4089,6 +4454,7 @@ impl Recording {
                 if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
                     self.current.stream.fix_place(10, 11, idx_va, idx_len);
                 }
+                self.snap_after_call(p, if kind == 1 { "ind_idx_rect" } else { "ind_gfx_rect" }, u64::from(max));
                 return true;
             }
         }
@@ -4134,6 +4500,8 @@ impl Recording {
                 self.current.stream.fix_place(10, 11, va, len);
             }
         }
+        let ind_tag = if kind == 3 { "ind_mesh" } else if kind == 1 { "ind_idx" } else { "ind_gfx" };
+        self.snap_after_call(p, ind_tag, u64::from(max));
         true
     }
 }
@@ -4366,6 +4734,13 @@ impl Recording {
                 self.fresh(&from);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+                if crate::snap::trace_shadow_on() && (crate::snap::is_traced_shadow(&from) || crate::snap::is_traced_shadow(&to)) {
+                    crate::snap::trace_shadow(format!(
+                        "copy_tex src_h={:#x}({}x{}x{} c{}) -> dst_h={:#x}({}x{}x{} c{}) sl={slice}->{to_slice} orig={origin:?} sz={size:?} at={at:?}",
+                        from.handle, from.width, from.height, from.depth_or_layers, from.console_format,
+                        to.handle, to.width, to.height, to.depth_or_layers, to.console_format
+                    ));
+                }
                 if level < from.base_mip || to_level < to.base_mip {
                     return true;
                 }
