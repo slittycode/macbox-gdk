@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::SubmittedSegment;
@@ -400,7 +400,7 @@ fn pump(s: &mut State) -> u32 {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
-                batch_words.push(super::Stream::BARRIER_WORD);
+                batch_words.push(JOIN_BARRIER);
             }
             if has_commands {
                 // Depth/stencil textures with compute-writable twins: bring the side
@@ -479,10 +479,10 @@ fn pump(s: &mut State) -> u32 {
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
     let submit_batch = |items: Vec<(SubmittedSegment, bool)>, is_compute: bool| {
-        const FIRST_MAX_SEGS: usize = 16;
-        const FIRST_MAX_WORDS: usize = 20_000;
-        const NEXT_MAX_SEGS: usize = 48;
-        const NEXT_MAX_WORDS: usize = 56_000;
+        const FIRST_MAX_SEGS: usize = 24;
+        const FIRST_MAX_WORDS: usize = 28_000;
+        const NEXT_MAX_SEGS: usize = 128;
+        const NEXT_MAX_WORDS: usize = 160_000;
         let mut chunk: Vec<(SubmittedSegment, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
@@ -827,12 +827,31 @@ fn log_submit_failure(words: &[u64], is_compute: bool, uploads: bool, fail: supe
     );
 }
 
+// These implicit boundaries order compute and indirect argument work.
+// Actual resource transitions carry their own render synchronization.
+const JOIN_BARRIER: u64 = super::Stream::BARRIER_WORD | super::Stream::BARRIER_NO_RENDER_BIT;
+const MAX_MERGED_WORDS: usize = 256_000;
+const SUBMIT_GAP_WAIT: Duration = Duration::from_micros(1_200);
+const SUBMIT_WAIT_CAP: Duration = Duration::from_millis(3);
+
+fn coalesce_wait(front: Option<&SubmitJob>, serials: (u64, u64), sync: bool, remaining: Duration) -> Option<Duration> {
+    let (completed, submitted) = serials;
+    // A control job at the front cuts the wait immediately. Never look
+    // around Present/Signal/Sync or stall an otherwise idle GPU.
+    if front.is_some() || sync || completed >= submitted || remaining.is_zero() {
+        None
+    } else {
+        Some(remaining.min(SUBMIT_GAP_WAIT))
+    }
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let mut last_submitted = 0;
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -846,25 +865,28 @@ fn workers() {
                         }
                     }
                     let first = q.pop_front().unwrap();
-                    // `execute` enqueues its batch right after its uploads: wait
-                    // for it rather than commit the uploads alone.
-                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() {
-                        q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                    let deadline = Instant::now() + SUBMIT_WAIT_CAP;
+                    let synchronous = sync();
+                    // Uploads may precede their graphics batch, but avoid an
+                    // unconditional wait when the GPU is ready for work.
+                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty()
+                        && let Some(wait) = coalesce_wait(q.front(), (m.completed(), last_submitted), synchronous, SUBMIT_WAIT_CAP)
+                    {
+                        q = SUBMIT_CV.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner()).0;
                     }
-                    // Coalesce an Uploads job with an immediately-following non-empty Batch,
-                    // and coalesce back-to-back queued non-empty Batches up to 56k words so
-                    // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. }) if !words.is_empty()) =>
+                            if matches!(q.front(), Some(SubmitJob::Batch { words, is_compute: false, .. })
+                                if !words.is_empty() && stream.words().len().saturating_add(words.len()) <= MAX_MERGED_WORDS) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed, .. }) = q.pop_front() else {
                                 unreachable!()
                             };
+                            // The upload blit closes and signals its own fence;
+                            // the following compute or render encoder already waits on it.
                             let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + 1 + words.len());
+                            let mut combined = Vec::with_capacity(up.len() + words.len());
                             combined.extend_from_slice(up);
-                            combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed, is_compute: false }
@@ -874,27 +896,49 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed, is_compute } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 96_000;
-                        while matches!(
-                            q.front(),
-                            Some(SubmitJob::Batch { words: next, is_compute: next_c, .. })
-                                if *next_c == is_compute && !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
-                        ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, .. }) =
-                                q.pop_front()
-                            else {
-                                unreachable!()
-                            };
-                            *seq = (*seq).max(next_seq);
-                            words.push(super::Stream::BARRIER_WORD);
-                            words.extend_from_slice(&next_words);
-                            keep_bytes.extend(next_keep);
-                            owed.writes.extend(next_owed.writes);
-                            owed.signals.extend(next_owed.signals);
-                            owed.pending_ids.extend(next_owed.pending_ids);
-                            owed.segments.extend(next_owed.segments);
-                            owed.pins.extend_from(next_owed.pins);
-                            owed.staging.extend(next_owed.staging);
+                        while words.len() < MAX_MERGED_WORDS {
+                            if q.is_empty() {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                let Some(wait) = coalesce_wait(q.front(), (m.completed(), last_submitted), synchronous, remaining) else {
+                                    break;
+                                };
+                                q = SUBMIT_CV.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner()).0;
+                                if q.is_empty() {
+                                    break;
+                                }
+                            }
+                            match q.front() {
+                                Some(SubmitJob::Batch { words: next, is_compute: next_c, .. })
+                                    if *next_c == is_compute && !next.is_empty()
+                                        && words.len().saturating_add(next.len()).saturating_add(1) <= MAX_MERGED_WORDS =>
+                                {
+                                    let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed, .. }) =
+                                        q.pop_front() else { unreachable!() };
+                                    *seq = (*seq).max(next_seq);
+                                    words.push(JOIN_BARRIER);
+                                    words.extend_from_slice(&next_words);
+                                    keep_bytes.extend(next_keep);
+                                    owed.writes.extend(next_owed.writes);
+                                    owed.signals.extend(next_owed.signals);
+                                    owed.pending_ids.extend(next_owed.pending_ids);
+                                    owed.segments.extend(next_owed.segments);
+                                    owed.pins.extend_from(next_owed.pins);
+                                    owed.staging.extend(next_owed.staging);
+                                }
+                                // Uploads run on the graphics queue, not an independent
+                                // compute queue. Appending a blit keeps its ordering fence.
+                                Some(SubmitJob::Uploads { stream, .. })
+                                    if !is_compute && words.len().saturating_add(stream.words().len()) <= MAX_MERGED_WORDS =>
+                                {
+                                    let Some(SubmitJob::Uploads { seq: up_seq, mut stream, staging }) = q.pop_front() else {
+                                        unreachable!()
+                                    };
+                                    *seq = (*seq).max(up_seq);
+                                    words.extend_from_slice(stream.sealed());
+                                    owed.staging.extend(staging);
+                                }
+                                _ => break,
+                            }
                         }
                     }
                     job
@@ -930,6 +974,7 @@ fn workers() {
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
+                                last_submitted = last_submitted.max(serial);
                                 if sync() {
                                     m.wait(serial, Duration::from_secs(2));
                                 }
@@ -963,6 +1008,7 @@ fn workers() {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
                                 Ok(serial) => {
+                                    last_submitted = last_submitted.max(serial);
                                     c.last = c.last.max(serial);
                                     owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
                                     OWING.notify_one();
@@ -1100,6 +1146,30 @@ mod tests {
 
         // Following non-empty segment without a barrier emits none.
         assert!(!step_barrier(any_commands, &mut pending, false, true));
+    }
+
+    #[test]
+    fn implicit_joins_skip_render_but_keep_compute_and_indirect_ordering() {
+        assert_eq!(JOIN_BARRIER & 0xffff_ffff, super::super::Stream::BARRIER_WORD);
+        assert_eq!(JOIN_BARRIER >> 32, super::super::Stream::BARRIER_NO_RENDER_BIT >> 32);
+    }
+
+    #[test]
+    fn busy_gpu_coalescing_does_not_wait_for_control_jobs_or_idle_gpu() {
+        let control = [
+            SubmitJob::Present { frame: 1, size: None, texture: None, overlay: None },
+            SubmitJob::Signal { fence: 0, value: 1, pending_id: 0 },
+            SubmitJob::Sync(Arc::new((Mutex::new(false), Condvar::new()))),
+        ];
+        for job in &control {
+            assert_eq!(coalesce_wait(Some(job), (4, 5), false, SUBMIT_WAIT_CAP), None);
+        }
+        assert_eq!(coalesce_wait(None, (5, 5), false, SUBMIT_WAIT_CAP), None);
+        assert_eq!(coalesce_wait(None, (4, 5), true, SUBMIT_WAIT_CAP), None);
+        assert_eq!(coalesce_wait(None, (4, 5), false, Duration::ZERO), None);
+        assert_eq!(coalesce_wait(None, (4, 5), false, SUBMIT_WAIT_CAP), Some(SUBMIT_GAP_WAIT));
+        let remaining = Duration::from_micros(500);
+        assert_eq!(coalesce_wait(None, (4, 5), false, remaining), Some(remaining));
     }
 
     #[test]
