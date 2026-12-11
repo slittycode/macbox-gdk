@@ -171,6 +171,7 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
+const METAL_PREBUILT_FILE: &str = "prebuilt-metal-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
@@ -528,8 +529,134 @@ fn listed(list: &[u8], tag: &str) -> HashSet<String> {
     }
 }
 
+/// What the Metal pre-build's list holds for: translator/shader settings,
+/// Metal pipeline-linking settings, Metal cache/converter env vars, and the
+/// Metal pipeline/layout source files.
+fn metal_tag() -> String {
+    use crate::shader_cache;
+    let translation = shader_cache::translation_build(shader_cache::runtime_options());
+    let env_vars: Vec<String> = [
+        "MACBOX_METAL_CACHE",
+        "MACBOX_METAL_NO_CACHE",
+        "MACBOX_METAL_ARCHIVE_WRITE",
+        "MACBOX_METAL_FAST_IR",
+        "MACBOX_METAL_IR_FLAGS",
+        "MACBOX_METAL_EXTRA_FLAGS",
+        "MACBOX_MSC_LIB",
+        "MACBOX_METAL_BOUNDS_SHADERS",
+        "MACBOX_SHADER_OVERRIDE_DIR",
+        "MACBOX_NO_DEPTH_WRITE",
+        "MACBOX_SKIP_PIPELINES",
+    ]
+    .into_iter()
+    .map(|name| std::env::var(name).unwrap_or_default())
+    .collect();
+    metal_tag_with(
+        translation,
+        super::link_mesh_outputs(),
+        super::link_mesh_over(),
+        super::refuse_over_limit_mesh(),
+        super::metal::direct_msl_on(),
+        &env_vars,
+    )
+}
+
+fn metal_tag_with(
+    translation: &[u8; 32],
+    link_mesh_outputs: bool,
+    link_mesh_over: u32,
+    refuse_over_limit_mesh: bool,
+    direct_msl: bool,
+    env_vars: &[String],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    let link_over = u64::from(link_mesh_over).to_le_bytes();
+    let flags = [
+        u8::from(link_mesh_outputs),
+        u8::from(refuse_over_limit_mesh),
+        u8::from(direct_msl),
+    ];
+    for part in [
+        translation.as_slice(),
+        &flags,
+        &link_over,
+        include_bytes!("metal.rs"),
+        include_bytes!("layout.rs"),
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    for v in env_vars {
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+struct MetalPrebuilt {
+    tag: String,
+    keys: HashSet<String>,
+    changed: bool,
+}
+
+static METAL_PREBUILT: Mutex<Option<MetalPrebuilt>> = Mutex::new(None);
+
+fn with_metal_prebuilt<R>(f: impl FnOnce(&mut MetalPrebuilt) -> R) -> R {
+    let mut guard = METAL_PREBUILT.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| {
+        let tag = metal_tag();
+        let ignore = std::env::var("MACBOX_METAL_PREBUILT_IGNORE").as_deref() == Ok("1");
+        let has_shards = crate::metal::metal().is_some_and(|m| {
+            let s = m.archive_stats(false);
+            s.enabled != 0 && s.shards_loaded > 0
+        });
+        let keys = if !ignore && has_shards {
+            DIR.get()
+                .and_then(|d| crate::read_file(&d.join(METAL_PREBUILT_FILE)).ok())
+                .map(|bytes| listed(&bytes, &tag))
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        MetalPrebuilt {
+            tag,
+            keys,
+            changed: false,
+        }
+    });
+    f(state)
+}
+
+/// Writes the Metal pre-build's key list to disk if anything was added.
+/// Callers must flush Metal binary archive shards first so keys are never
+/// recorded ahead of their `.metallib` shards.
+pub(crate) fn save_metal_prebuilt() {
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    let text = {
+        let mut guard = METAL_PREBUILT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if !state.changed || state.keys.is_empty() {
+            return;
+        }
+        state.changed = false;
+        list(&state.tag, &state.keys)
+    };
+    if let Err(e) = crate::make_dir(dir)
+        .and_then(|()| write_atomically(&dir.join(METAL_PREBUILT_FILE), &[text.as_bytes()]))
+    {
+        tracing::warn!(error = %e, "metal prebuilt pipeline list not saved");
+    }
+}
+
 /// Whether the pre-build has the title pipeline `key` in the library.
 pub(crate) fn prebuilt(key: &str) -> bool {
+    if crate::metal::on() {
+        return with_metal_prebuilt(|m| m.keys.contains(key));
+    }
     library().is_some_and(|l| {
         l.state
             .lock()
@@ -541,6 +668,12 @@ pub(crate) fn prebuilt(key: &str) -> bool {
 
 /// The pre-build has the title pipeline `key` in the library now.
 pub(crate) fn note_prebuilt(key: String) {
+    if crate::metal::on() {
+        with_metal_prebuilt(|m| {
+            m.changed |= m.keys.insert(key);
+        });
+        return;
+    }
     if let Some(l) = library() {
         let mut l = l.state.lock().unwrap_or_else(|e| e.into_inner());
         l.prebuilt_changed |= l.prebuilt.insert(key);
@@ -1195,6 +1328,27 @@ mod tests {
                 super::super::link_mesh_outputs(),
             )
         );
+    }
+
+    #[test]
+    fn changing_metal_settings_invalidates_the_metal_prebuilt_list() {
+        use crate::shader_cache::{runtime_options, translation_build};
+
+        let t = translation_build(runtime_options());
+        let envs = |fast_ir: &str| vec![fast_ir.to_owned()];
+        let base = metal_tag_with(t, true, 32768, true, false, &envs("safe"));
+        let keys = HashSet::from(["metal_pipe".to_owned()]);
+        let saved = list(&base, &keys);
+        assert_eq!(listed(saved.as_bytes(), &base), keys);
+        for changed in [
+            metal_tag_with(t, false, 32768, true, false, &envs("safe")),
+            metal_tag_with(t, true, 16384, true, false, &envs("safe")),
+            metal_tag_with(t, true, 32768, false, false, &envs("safe")),
+            metal_tag_with(t, true, 32768, true, true, &envs("safe")),
+            metal_tag_with(t, true, 32768, true, false, &envs("nobounds")),
+        ] {
+            assert!(listed(saved.as_bytes(), &changed).is_empty());
+        }
     }
 
     #[test]

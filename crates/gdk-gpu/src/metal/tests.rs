@@ -4324,3 +4324,92 @@ fn gpu_detile_mips_and_partial_rows_match_cpu() {
         }
     }
 }
+
+/// Offline `MACBOX_PREBUILD=1` compiles compute pipelines directly into the
+/// parallel per-kind binary archive slots without allocating runtime handles,
+/// flushes them on `archive_stats(true)`, and a subsequent normal run hits the
+/// written compute shard through `read_archives_by_kind`.
+#[test]
+fn prebuild_parallel_archive_writes_compute_shard_and_hits_by_kind() {
+    const NAME: &str = "prebuild_parallel_archive_writes_compute_shard_and_hits_by_kind";
+    const PHASE: &str = "MACBOX_TEST_PREBUILD_ARCHIVE_PHASE";
+    const MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = tid * 3u + 1u;
+}
+"#;
+    if let Ok(phase) = std::env::var(PHASE) {
+        let m = metal().expect("child must have Metal bridge");
+        let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
+        let folder = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("metal-cache-")))
+            .expect("bridge created cache folder");
+        let shard = folder.join("pipelines-c-00.metallib");
+        let before = m.archive_stats(false);
+        match phase.as_str() {
+            "prebuild" => {
+                assert_eq!(before.enabled, 1, "{before:?}");
+                assert_eq!(before.shards_loaded, 0, "{before:?}");
+                let p = m.compute_pipeline_msl(MSL, [32, 1, 1]).expect("prebuild compute pipeline");
+                assert_eq!(p.handle, 0, "prebuild mode must not allocate a runtime pipeline handle");
+                let after = m.archive_stats(true);
+                assert!(after.shards_written >= 1, "expected prebuilt shard write: {after:?}");
+                assert_eq!(
+                    (after.add_failures, after.save_failures, after.rename_failures),
+                    (0, 0, 0),
+                    "{after:?}"
+                );
+                assert!(
+                    std::fs::metadata(&shard).is_ok_and(|md| md.is_file() && md.len() > 0),
+                    "missing compute shard at {shard:?}"
+                );
+            }
+            "hit" => {
+                assert_eq!(before.enabled, 0, "{before:?}");
+                assert_eq!(before.shards_loaded, 1, "{before:?}");
+                let p = m.compute_pipeline_msl(MSL, [32, 1, 1]).expect("compute pipeline from shard");
+                assert_ne!(p.handle, 0, "normal mode must return a live pipeline handle");
+                let after = m.archive_stats(false);
+                assert!(after.hits > before.hits, "expected binary archive hit: {before:?} -> {after:?}");
+                assert_eq!(after.misses, before.misses, "unexpected miss: {before:?} -> {after:?}");
+                m.release(p.handle);
+            }
+            other => panic!("unknown phase {other}"),
+        }
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = format!(r"Z:\tmp\macbox-prebuild-archive-test-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for (phase, prebuild, write) in [("prebuild", "1", "1"), ("hit", "0", "0")] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(PHASE, phase)
+            .env("MACBOX_PREBUILD", prebuild)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", write)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}

@@ -238,6 +238,21 @@ struct RectGsSource {
 }
 
 impl MetalPipeline {
+    /// Releases Metal handles immediately instead of deferring through `bury()`.
+    /// Only safe when the pipeline was never referenced by any command buffer
+    /// (e.g., offline prebuild).
+    pub(crate) fn release_now(mut self) {
+        if let Some(m) = crate::metal::metal_if_loaded() {
+            for h in [self.handle, self.depth] {
+                if h != 0 {
+                    m.release(h);
+                }
+            }
+        }
+        self.handle = 0;
+        self.depth = 0;
+    }
+
     /// Returns the Metal handle and geometry sizes for drawing this pipeline
     /// with `RECTANGLE_LIST`, lazily building a `rectangle_gs` variant if it
     /// was created as a no-input-layout `TRIANGLE` PSO.
@@ -516,7 +531,7 @@ fn profile_id(container: &[u8]) -> u32 {
     h as u32
 }
 
-fn direct_msl_on() -> bool {
+pub(crate) fn direct_msl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
 }

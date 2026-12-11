@@ -13,11 +13,12 @@ cat > "$tmp/probe.m" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 static id archive_save_queue;
-static NSArray *read_archives;
+enum { ARCHIVE_KINDS = 4 };
+static NSArray *read_archives_by_kind[ARCHIVE_KINDS];
 EOF
 extract() {
     awk -v name="$1" '
-        $0 == "static int " name "(void)" { copy = 1 }
+        $0 ~ "^static int " name "\\((void|int kind)\\)$" { copy = 1 }
         copy { print }
         copy && /^}/ { found = 1; exit }
         END { if (!found) exit 1 }
@@ -39,7 +40,7 @@ static void *worker(void *unused) {
     atomic_fetch_add(&ready, 1);
     while (!atomic_load(&start)) { }
     int value = which == 0 ? tight_heaps() : which == 1 ? archive_write_enabled() :
-                which == 2 ? use_binary_archive() : which == 3 ? fps_overlay_enabled() : present_stretch_enabled();
+                which == 2 ? use_binary_archive(0) : which == 3 ? fps_overlay_enabled() : present_stretch_enabled();
     if (value != expected) atomic_store(&failed, 1);
     return NULL;
 }
@@ -47,7 +48,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
     @autoreleasepool {
         which = atoi(argv[1]); expected = atoi(argv[2]);
-        archive_save_queue = [NSObject new]; read_archives = @[@1];
+        archive_save_queue = [NSObject new]; read_archives_by_kind[0] = @[@1];
         pthread_t threads[32];
         for (int i = 0; i < 32; ++i)
             if (pthread_create(&threads[i], NULL, worker, NULL)) return 2;

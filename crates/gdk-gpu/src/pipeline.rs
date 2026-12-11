@@ -1357,9 +1357,68 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+#[cfg(windows)]
+static METAL_UNFLUSHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static METAL_FLUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Flushes Metal binary archive shards and persists `prebuilt-metal-pipelines.txt`.
+/// With `force == false`, flushes every 256 newly prebuilt pipelines (blocking at 512+
+/// for backpressure so `metal-bridge.sh`'s 4096-entry `archive_pending` queue never drops).
+#[cfg(windows)]
+fn flush_metal_archives(force: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !force && std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1") {
+        // In `MACBOX_PREBUILD=1` mode, `metal-bridge.sh`'s parallel archive
+        // builder slots self-serialize full 200-pipeline shards automatically;
+        // skip mid-run force flushes so we don't stall workers or write tiny shards.
+        return;
+    }
+    let _guard = if force {
+        METAL_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        let n = METAL_UNFLUSHED.fetch_add(1, Relaxed) + 1;
+        if n < 256 {
+            return;
+        }
+        if n < 512 {
+            match METAL_FLUSH_LOCK.try_lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            }
+        } else {
+            METAL_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    if !force && METAL_UNFLUSHED.load(Relaxed) == 0 {
+        return;
+    }
+    METAL_UNFLUSHED.store(0, Relaxed);
+    if let Some(m) = crate::metal::metal_if_loaded() {
+        let s = m.archive_stats(true);
+        if force {
+            tracing::info!(
+                enabled = s.enabled,
+                hits = s.hits,
+                misses = s.misses,
+                shards_loaded = s.shards_loaded,
+                shards_written = s.shards_written,
+                add_failures = s.add_failures,
+                save_failures = s.save_failures,
+                rename_failures = s.rename_failures,
+                "metal binary archive flushed"
+            );
+        }
+    }
+    library::save_metal_prebuilt();
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    if crate::metal::on() {
+        flush_metal_archives(true);
+    }
     library::save(true);
 }
 
@@ -1424,6 +1483,25 @@ impl Prebuild {
         // Without the run's log lines per shader and pipeline: tens of
         // thousands of them would bury the pre-build's own report.
         let quiet = tracing::Dispatch::none();
+        if crate::metal::on() {
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref())
+            });
+            return match made {
+                Some(p) => {
+                    p.release_now();
+                    #[cfg(feature = "diagnostics")]
+                    make::log_built(&key);
+                    library::note_prebuilt(key);
+                    flush_metal_archives(false);
+                    Ok(())
+                }
+                None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "Metal refuses it".into(),
+                }),
+            };
+        }
         let made = tracing::dispatcher::with_default(&quiet, || {
             host::HostPipeline::new(&self.shaders, self.graphics.as_deref())
         });
@@ -1448,8 +1526,33 @@ impl Prebuild {
 /// Host pipelines made, and loaded from the library, since the start.
 #[cfg(windows)]
 pub fn pipeline_counts() -> (u64, u64) {
+    if crate::metal::on() {
+        let total: u64 = metal::made().into_iter().sum();
+        let hits = crate::metal::metal_if_loaded().map_or(0, |m| m.archive_stats(false).hits);
+        return (total.saturating_sub(hits), hits);
+    }
     use std::sync::atomic::Ordering::Relaxed;
     (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+}
+
+/// Summary of the Metal binary archive counters, if the Metal backend was used.
+#[cfg(windows)]
+pub fn metal_archive_summary() -> Option<String> {
+    if !crate::metal::on() {
+        return None;
+    }
+    let s = crate::metal::metal_if_loaded()?.archive_stats(false);
+    Some(format!(
+        "enabled={} hits={} misses={} shards_loaded={} shards_written={} failures=(add={},save={},rename={})",
+        s.enabled,
+        s.hits,
+        s.misses,
+        s.shards_loaded,
+        s.shards_written,
+        s.add_failures,
+        s.save_failures,
+        s.rename_failures,
+    ))
 }
 
 /// Whether a pre-build has put the title pipeline `key` in the library
