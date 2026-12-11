@@ -183,7 +183,10 @@ mod tests {
     fn tls_array() -> usize {
         let array: usize;
         // SAFETY: reads TEB.ThreadLocalStoragePointer.
+        #[cfg(target_arch = "x86_64")]
         unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array) };
+        #[cfg(target_arch = "arm64ec")]
+        unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array) };
         array
     }
 

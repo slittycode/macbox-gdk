@@ -4413,3 +4413,57 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
     let _ = std::fs::remove_dir_all(&root);
     outcome.unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn bridge_vm_remap_and_detach_share_and_isolate_pages() {
+    let Some(m) = bridge("bridge_vm_remap_and_detach_share_and_isolate_pages") else { return };
+    const LEN: usize = 128 << 10;
+    let heap = crate::alias::MetalPhysicalHeap::new(LEN).expect("MetalPhysicalHeap::new");
+    let view = Memory::new(LEN);
+    let readback = m.new_buffer(64).expect("readback buffer");
+
+    // Write a marker through the heap's CPU pointer, then alias `view` onto it via Call::VmRemap.
+    // SAFETY: `heap` owns `LEN` bytes at `cpu_address()`.
+    unsafe {
+        std::ptr::write_bytes(heap.cpu_address() as *mut u8, 0x3C, 64);
+        assert!(heap.alias_view(view.at as usize, 0, LEN), "alias_view via bridge vm_remap failed");
+    }
+    assert_eq!(&view.bytes()[..64], &[0x3Cu8; 64]);
+
+    // Mutate through the aliased view and verify both the heap CPU mapping and GPU copy see it.
+    view.bytes()[..64].fill(0xA5);
+    let mut heap_head = [0u8; 64];
+    // SAFETY: `heap` is live and 64 <= LEN.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64]);
+
+    let (heap_handle, heap_off, _) = heap.slice(0);
+    let mut s = Stream::default();
+    s.copy((heap_handle, heap_off as u64), (readback.handle, 0), 64);
+    let ser = m.submit(&mut s).expect("submit");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser, "GPU copy did not finish");
+    let mut gpu_head = [0u8; 64];
+    // SAFETY: GPU copy completed above.
+    unsafe { std::ptr::copy_nonoverlapping(readback.cpu as *const u8, gpu_head.as_mut_ptr(), 64) };
+    m.release(readback.handle);
+    assert_eq!(gpu_head, [0xA5u8; 64]);
+
+    // Detach via Call::VmDetach: view becomes zeroed and isolated from the heap.
+    // SAFETY: `view` owns `[view.at, view.at + LEN)`, 64 KiB aligned.
+    assert!(unsafe { crate::alias::metal_detach_view(view.at as usize, LEN) }, "metal_detach_view failed");
+    assert_eq!(&view.bytes()[..64], &[0u8; 64]);
+    view.bytes()[..64].fill(0x7E);
+    // SAFETY: `heap` is still live.
+    unsafe { std::ptr::copy_nonoverlapping(heap.cpu_address() as *const u8, heap_head.as_mut_ptr(), 64) };
+    assert_eq!(heap_head, [0xA5u8; 64], "detached view write leaked into heap");
+}
+
+#[test]
+fn bridge_host_memory_returns_macos_counts() {
+    let Some(m) = bridge("bridge_host_memory_returns_macos_counts") else { return };
+    let (total, level, compressor, swap) = m.host_memory().expect("bridge host_memory");
+    assert!(total > 0 && total < (1024u64 << 30), "unexpected total {total}");
+    assert!(level <= 100, "unexpected level {level}");
+    assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
+    assert!(swap.is_some(), "expected vm.swapusage");
+}

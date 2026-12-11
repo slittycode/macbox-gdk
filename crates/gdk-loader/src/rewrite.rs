@@ -185,6 +185,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn cpuid(leaf: u32, register: fn(std::arch::x86_64::CpuidResult) -> u32, bit: u32) -> bool {
         let max = std::arch::x86_64::__cpuid(leaf & 0x8000_0000).eax;
         max >= leaf && register(std::arch::x86_64::__cpuid(leaf)) >> bit & 1 != 0
@@ -206,8 +207,10 @@ pub(crate) mod tests {
         assert_eq!(run(), 8);
         // Lacking monitorx (leaf 0x8000_0001 ecx 29) or rdpru (0x8000_0008
         // ebx 4), the CPU trapped and the sites were rewritten.
-        let monitorx = cpuid(0x8000_0001, |r| r.ecx, 29);
-        let rdpru = cpuid(0x8000_0008, |r| r.ebx, 4);
+        #[cfg(target_arch = "x86_64")]
+        let (monitorx, rdpru) = (cpuid(0x8000_0001, |r| r.ecx, 29), cpuid(0x8000_0008, |r| r.ebx, 4));
+        #[cfg(not(target_arch = "x86_64"))]
+        let (monitorx, rdpru) = (false, false);
         let sites = [(9, [0x0f, 0x1f, 0x00], monitorx), (14, [0xf3, 0x90, 0x90], monitorx), (18, [0x0f, 0x31, 0x90], rdpru)];
         for (offset, new, native) in sites {
             // SAFETY: inside the page.

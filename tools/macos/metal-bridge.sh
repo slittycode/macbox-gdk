@@ -17,12 +17,23 @@ set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
-mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-so="$out/x86_64-unix/macbox_metal.so"
-dll="$out/x86_64-windows/macbox_metal.dll"
-so_tmp="$so.tmp.$$"
-dll_tmp="$dll.tmp.$$"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+arch="${MACBOX_BRIDGE_ARCH:-x86_64}"
+case "$arch" in
+    x86_64) unix_dir="x86_64-unix"; win_dir="x86_64-windows"; clang_arch="x86_64" ;;
+    arm64)  unix_dir="aarch64-unix"; win_dir="aarch64-windows"; clang_arch="arm64" ;;
+    *) echo "unsupported MACBOX_BRIDGE_ARCH: $arch (expected x86_64 or arm64)" >&2; exit 2 ;;
+esac
+mkdir -p "$out/$unix_dir"
+[ "$cc" = none ] || mkdir -p "$out/$win_dir"
+so="$out/$unix_dir/macbox_metal.so"
+dll="$out/$win_dir/macbox_metal.dll"
+# Keep the final basenames inside a temp directory so PE export tables (emitted
+# on ARM64EC) record `macbox_metal.dll` rather than a `.tmp.$$` suffix, which
+# Wine 12's find_builtin_dll matches when binding the Unix library.
+tmp_dir=$(mktemp -d "$out/bridge.tmp.XXXXXX")
+so_tmp="$tmp_dir/macbox_metal.so"
+dll_tmp="$tmp_dir/macbox_metal.dll"
+trap 'rm -rf "$tmp_dir"' EXIT
 
 {
 cat <<'OBJC'
@@ -73,7 +84,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1542,7 +1553,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1632,6 +1643,15 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        u64 hflags = 0;
+#if defined(__aarch64__)
+        hflags |= 1ull;
+#endif
+        int translated = 0;
+        size_t tlen = sizeof(translated);
+        if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
+            hflags |= 2ull;
+        a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         static int logged_path = 0;
         if (!logged_path) {
@@ -4500,6 +4520,16 @@ static int load_converter(char *err, size_t errlen)
             *(void **)&ir.FloatToUnorm = dlsym(h, "_Z27IRCompilerPatchFloatToUnormP10IRCompilerb");
             *(void **)&ir.PayloadReadWA = dlsym(h, "_Z32IRCompilerEnableGOSPayloadReadWAP10IRCompilerb");
             *(void **)&ir.ShaderDetection = dlsym(h, "_Z31IRCompilerEnableShaderDetectionP10IRCompilerb");
+            if (!ir.Yield || !ir.GloballyCoherent || !ir.FP64Emulation || !ir.FloatToUnorm || !ir.PayloadReadWA || !ir.ShaderDetection) {
+                fprintf(stderr, "macbox_metal: MSC %s missing optional D3DMetal symbols:%s%s%s%s%s%s\n",
+                        path ? path : "?",
+                        ir.Yield ? "" : " Yield",
+                        ir.GloballyCoherent ? "" : " GloballyCoherent",
+                        ir.FP64Emulation ? "" : " FP64Emulation",
+                        ir.FloatToUnorm ? "" : " FloatToUnorm",
+                        ir.PayloadReadWA ? "" : " PayloadReadWA",
+                        ir.ShaderDetection ? "" : " ShaderDetection");
+            }
         }
         // Last: the other calls test this one to know the table is whole.
         SYM(CompilerCreate, "IRCompilerCreate")
@@ -6783,10 +6813,13 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 OBJC
 sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
-} | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
+} | /usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController
-codesign -s - -f "$so_tmp" 2>/dev/null
+codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
+nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+mv -f "$so_tmp" "$so"
+[ "$cc" = none ] && exit 0
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
@@ -6805,6 +6838,4 @@ C
 pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
-nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
-mv -f "$so_tmp" "$so"
 mv -f "$dll_tmp" "$dll"

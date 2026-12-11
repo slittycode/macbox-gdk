@@ -65,7 +65,7 @@ pub fn run(
         let low_guards = match std::env::var("MACBOX_LOW_GUARDS").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => !gdk_gpu::rosetta(),
+            _ => !gdk_gpu::wine_darwin(),
         };
         if low_guards {
             gdk_hle::modules::xmem::low_guards::install();
@@ -80,6 +80,9 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     println!("build          {hash}");
+    if gdk_gpu::native_arm64_wine() {
+        println!("wine host      native arm64");
+    }
     // Rosetta cannot resume masked vector stores when they fault partway.
     let masked = gdk_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", gdk_loader::masked::summary(&masked));

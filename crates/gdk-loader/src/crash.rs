@@ -204,6 +204,7 @@ fn host() -> String {
 }
 
 /// The CPU's brand string, e.g. `AMD Ryzen 7 5700X3D 8-Core Processor`.
+#[cfg(target_arch = "x86_64")]
 fn cpu_name() -> String {
     use std::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0004 {
@@ -219,6 +220,11 @@ fn cpu_name() -> String {
     let padding = |c: char| c == '\0' || c.is_whitespace();
     let name = String::from_utf8_lossy(&bytes);
     name.trim_matches(padding).to_owned()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_name() -> String {
+    "ARM64EC".into()
 }
 
 /// The running Windows as `major.minor.build`. `RtlGetVersion` gives the
@@ -495,8 +501,22 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 /// user mode).
 pub(crate) fn read_counter(context: &mut CONTEXT) {
     let known = context.Rcx as u32 <= 1;
-    // SAFETY: rdtsc is on every x86-64 CPU.
-    let cycles = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
+    let cycles = if known {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: rdtsc is on every x86-64 CPU.
+        unsafe { std::arch::x86_64::_rdtsc() }
+        #[cfg(target_arch = "arm64ec")]
+        // SAFETY: cntvct_el0 is the user-readable ARMv8 virtual counter.
+        unsafe {
+            let v: u64;
+            std::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack));
+            v
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
+        0
+    } else {
+        0
+    };
     context.Rax = cycles & 0xffff_ffff;
     context.Rdx = cycles >> 32;
 }
@@ -1384,6 +1404,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_arch = "arm64ec",
+        ignore = "self-stack helpers are compiled as ARM64EC rather than x86-64"
+    )]
     fn unwinds_like_the_system_walk() {
         // Asking the system's own walk whether the stack looks right is not
         // reliable: on Windows 10 x64 debug builds `RtlCaptureStackBackTrace`
@@ -1682,6 +1706,7 @@ mod tests {
         println!("{line}");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn clzero_zeroes_its_line_on_any_cpu() {
         report_crashes();
@@ -1725,15 +1750,23 @@ mod tests {
 
     /// The flags a native `cmp a, b` leaves.
     fn native_compare(a: u64, b: u64) -> u32 {
-        let flags: u64;
-        // SAFETY: compares two registers and reads the flags.
-        unsafe {
-            std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}",
-                a = in(reg) a, b = in(reg) b, f = out(reg) flags)
-        };
-        flags as u32 & CMP_FLAGS
+        #[cfg(target_arch = "x86_64")]
+        {
+            let flags: u64;
+            // SAFETY: compares two registers and reads the flags.
+            unsafe {
+                std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}",
+                    a = in(reg) a, b = in(reg) b, f = out(reg) flags)
+            };
+            flags as u32 & CMP_FLAGS
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cmp_flags(a, b) & CMP_FLAGS
+        }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn compare_sets_flags_like_the_cpu() {
         let values = [0, 1, 0x40, 0x7f, 0x80, 0xff, 1 << 63, (1 << 63) - 1, !0, !0 - 0x40];
@@ -1744,6 +1777,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn clzero_loops_end_like_their_last_pass() {
         report_crashes();

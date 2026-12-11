@@ -68,10 +68,13 @@ pub fn fault_tracking() -> bool {
     *ON
 }
 
-/// Whether tracking runs under Rosetta, so the stores Rosetta cannot resume
-/// after a fault must be rewritten at load time (`gdk_loader::masked`).
+/// Whether tracking runs under Wine on macOS (Rosetta 2 or native ARM64 Wine +
+/// FEX), where unpatched 256-bit AVX masked stores cannot safely resume after a
+/// `PAGE_READONLY` write fault (Rosetta hangs; Wine ARM64EC + FEX drops the
+/// upper 128-bit `YMM` lane on `vpmaskmovd` resume) and must be rewritten at
+/// load time (`gdk_loader::masked`).
 pub fn stores_need_patching() -> bool {
-    fault_tracking() && rosetta()
+    fault_tracking() && wine_darwin()
 }
 
 /// `fault_tracking` from the variable's value and the default.
@@ -83,27 +86,73 @@ fn decide(var: Option<&str>, default: bool) -> bool {
     }
 }
 
-/// Whether x86-64 code here runs under Rosetta: Wine on macOS, whose
-/// x86-64 Wine only runs that way on the Apple silicon Macs D3DMetal needs.
-pub fn rosetta() -> bool {
-    use std::ffi::{CStr, c_char};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
-    // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
-    // `wine_get_host_version` (cdecl, two out pointers) sets them to static
-    // strings: the host's `uname` system name and release.
-    unsafe {
-        let Some(f) = GetProcAddress(
-            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
-            c"wine_get_host_version".as_ptr().cast(),
-        ) else {
+/// Whether this process is running under Wine on macOS (either x86-64 Wine
+/// under Rosetta 2, or native ARM64 Wine + FEX/ARM64EC).
+pub fn wine_darwin() -> bool {
+    static DARWIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DARWIN.get_or_init(|| {
+        use std::ffi::{CStr, c_char};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+        // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
+        // `wine_get_host_version` (cdecl, two out pointers) sets them to static
+        // strings: the host's `uname` system name and release.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"wine_get_host_version".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: HostVersion = std::mem::transmute(f);
+            let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
+            f(&mut sysname, &mut release);
+            !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
+        }
+    })
+}
+
+/// Whether this process is running under native ARM64 Wine on macOS
+/// (Wine 11.23+ / 12.0+ with ARM64EC/FEX) rather than x86-64 Wine under Rosetta 2.
+pub fn native_arm64_wine() -> bool {
+    static ARM64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARM64.get_or_init(|| {
+        if !wine_darwin() {
             return false;
-        };
-        let f: HostVersion = std::mem::transmute(f);
-        let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
-        f(&mut sysname, &mut release);
-        !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
-    }
+        }
+        match std::env::var("MACBOX_WINE_ARM64").ok().as_deref() {
+            Some("1") => return true,
+            Some("0") => return false,
+            _ => {}
+        }
+        if cfg!(target_arch = "arm64ec") {
+            return true;
+        }
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type IsWow64Process2Fn = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+        const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+        // SAFETY: kernel32 is always loaded; `IsWow64Process2` is queried dynamically
+        // so older Wine builds without it return `false`.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
+                c"IsWow64Process2".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: IsWow64Process2Fn = std::mem::transmute(f);
+            let (mut proc_machine, mut native_machine) = (0u16, 0u16);
+            f(-1isize as *mut c_void, &mut proc_machine, &mut native_machine) != 0
+                && native_machine == IMAGE_FILE_MACHINE_ARM64
+        }
+    })
+}
+
+/// Whether x86-64 code here runs under Rosetta 2: Wine on macOS without a
+/// native ARM64 Wine host.
+pub fn rosetta() -> bool {
+    wine_darwin() && !native_arm64_wine()
 }
 
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
@@ -5179,8 +5228,8 @@ pub(crate) mod tests {
         assert!(decide(None, true));
         assert!(!decide(None, false));
         assert!(!decide(Some("2"), false));
-        // Stores are patched exactly when tracking runs under Rosetta.
-        assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
+        // Stores are patched whenever tracking runs under Wine on macOS.
+        assert_eq!(stores_need_patching(), fault_tracking() && wine_darwin());
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),

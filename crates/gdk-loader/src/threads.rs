@@ -305,7 +305,10 @@ impl OwnTls {
         // image's, and Windows set up its block on this thread before
         // calling TLS callbacks.
         let (block, len) = unsafe {
+            #[cfg(target_arch = "x86_64")]
             std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly));
+            #[cfg(target_arch = "arm64ec")]
+            std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly));
             let dir = &raw const _tls_used;
             let block = *array.add((*dir).index.read() as usize);
             (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)

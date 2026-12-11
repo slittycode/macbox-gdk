@@ -4781,6 +4781,74 @@ static void metal_bridge_destructor(void)
     }
 }
 
+// 27: alias `[src, src + size)` onto `[target, target + size)` in this task via mach_vm_remap.
+struct vm_remap_args { u64 target, src, size, flags, ok, kr, out_addr; };
+static NTSTATUS bridge_vm_remap(void *p)
+{
+    struct vm_remap_args *a = p;
+    mach_vm_address_t dst = (mach_vm_address_t)a->target;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    kern_return_t kr = mach_vm_remap(
+        mach_task_self(), &dst, (mach_vm_size_t)a->size, 0, (int)a->flags,
+        mach_task_self(), (mach_vm_address_t)a->src, FALSE,
+        &cur_prot, &max_prot, VM_INHERIT_COPY);
+    a->kr = (u64)(uint32_t)kr;
+    a->out_addr = (u64)dst;
+    a->ok = (kr == KERN_SUCCESS && dst == (mach_vm_address_t)a->target) ? 1 : 0;
+    return 0;
+}
+
+// 28: replace `[target, target + size)` with fresh private zeroed anonymous pages.
+struct vm_detach_args { u64 target, size, ok; };
+static NTSTATUS vm_detach(void *p)
+{
+    struct vm_detach_args *a = p;
+    void *res = mmap((void *)(uintptr_t)a->target, (size_t)a->size,
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+    a->ok = (res != MAP_FAILED && (uintptr_t)res == (uintptr_t)a->target) ? 1 : 0;
+    return 0;
+}
+
+// 29: macOS host memory counters via sysctlbyname (hw.memsize, kern.memorystatus_level,
+// vm.compressor_bytes_used, vm.swapusage).
+struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap; };
+static NTSTATUS host_memory(void *p)
+{
+    struct host_memory_args *a = p;
+    u64 total = 0, comp = 0;
+    uint32_t level = 0;
+    struct xsw_usage xsu;
+    memset(&xsu, 0, sizeof(xsu));
+    size_t sz = sizeof(total);
+    int got_total = sysctlbyname("hw.memsize", &total, &sz, NULL, 0) == 0 && sz == sizeof(total) && total > 0;
+    sz = sizeof(level);
+    int got_level = sysctlbyname("kern.memorystatus_level", &level, &sz, NULL, 0) == 0 && sz == sizeof(level);
+    if (!got_total || !got_level) {
+        a->ok = 0;
+        return 0;
+    }
+    a->total = total;
+    a->level = level > 100 ? 100 : (u64)level;
+    sz = sizeof(comp);
+    if (sysctlbyname("vm.compressor_bytes_used", &comp, &sz, NULL, 0) == 0 && sz == sizeof(comp)) {
+        a->has_compressor = 1;
+        a->compressor = comp;
+    } else {
+        a->has_compressor = 0;
+        a->compressor = 0;
+    }
+    sz = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &sz, NULL, 0) == 0 && sz == sizeof(xsu)) {
+        a->has_swap = 1;
+        a->swap = (u64)xsu.xsu_used;
+    } else {
+        a->has_swap = 0;
+        a->swap = 0;
+    }
+    a->ok = 1;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -4809,5 +4877,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     set_thread_qos,
     set_residency,
     shutdown_gpu,
+    bridge_vm_remap,
+    vm_detach,
+    host_memory,
 };
 OBJC
