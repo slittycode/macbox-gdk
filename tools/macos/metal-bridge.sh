@@ -89,10 +89,17 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLCommandQueue> compute_queue;
+static id<MTLCommandQueue> rt_queue;
 static id<MTLSharedEvent> event;
 static id<MTLSharedEvent> compute_event;
+static id<MTLSharedEvent> rt_event;
+static id<MTLSharedEvent> rt_tlas_event;
+static _Atomic u64 rt_event_val = 0;
+static _Atomic u64 rt_event_waited = 0;
+static _Atomic u64 rt_tlas_event_val = 0;
+static _Atomic u64 rt_blas_inflight = 0;
 static int async_compute_on = 0;
-static u64 last_direct_serial;
+static _Atomic u64 last_direct_serial;
 static u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
@@ -1356,9 +1363,9 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         }
         if (measure && cnt_out) *cnt_out += n;
     }
-    // Released BLAS/TLAS also leave the attached RT set between presents, so
-    // runs without a swap chain do not keep them resident.
-    if (residency_rt && residency_rt_removed >= 16) {
+    // New or released BLAS/TLAS: commit residency_rt before work runs so fresh
+    // BLASes (even when TLAS is skipped) stay resident and freed ones leave.
+    if (residency_rt && (residency_rt_added || residency_rt_removed >= 16)) {
         [residency_rt commit];
         if (residency_detach) { [residency_rt requestResidency]; req_rt = 1; }
         residency_rt_added = 0;
