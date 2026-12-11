@@ -155,7 +155,7 @@ mod spatial;
 /// used: it holds this module only when serving.
 pub fn use_host_dir(dir: Option<&Path>) {
     if spatial::selected() {
-        tracing::info!("FidelityFX: using the native Metal spatial upscaler");
+        tracing::info!(mode = spatial::mode_name(), "FidelityFX: using the native Metal upscaler");
         return;
     }
     let Some(dir) = dir else {

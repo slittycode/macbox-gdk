@@ -18,6 +18,21 @@ fn mode_for(value: Option<&str>) -> UpscaleMode {
     }
 }
 
+impl UpscaleMode {
+    fn name(self) -> &'static str {
+        match self {
+            UpscaleMode::Temporal => "MetalFX temporal",
+            UpscaleMode::Spatial => "MetalFX spatial",
+            UpscaleMode::Bilinear => "bilinear",
+        }
+    }
+}
+
+/// The scaling `MACBOX_FIDELITYFX_METALFX` selects, for the log.
+pub(super) fn mode_name() -> &'static str {
+    mode().name()
+}
+
 fn mode() -> UpscaleMode {
     static MODE: OnceLock<UpscaleMode> = OnceLock::new();
     *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
@@ -348,6 +363,9 @@ mod tests {
         assert_eq!(mode_for(Some("temporal")), UpscaleMode::Temporal);
         assert_eq!(mode_for(Some("spatial")), UpscaleMode::Spatial);
         assert_eq!(mode_for(Some("bilinear")), UpscaleMode::Bilinear);
+        assert_eq!(mode_for(None).name(), "MetalFX temporal");
+        assert_eq!(mode_for(Some("spatial")).name(), "MetalFX spatial");
+        assert_eq!(mode_for(Some("bilinear")).name(), "bilinear");
         assert_eq!(jitter_phases(1280, 1920, UpscaleMode::Temporal), 18);
         assert_eq!(jitter_phases(1280, 1920, UpscaleMode::Spatial), 1);
         assert_eq!(jitter_offset(0, 18, UpscaleMode::Spatial), (0.0, 0.0));
