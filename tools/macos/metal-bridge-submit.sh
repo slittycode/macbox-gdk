@@ -3,6 +3,20 @@
 # Emitted to stdout for tools/macos/metal-bridge.sh so each script stays well under
 # the repository asset-policy 512 KiB text-file limit.
 cat <<'OBJC'
+static inline void mfx_note_gpu_time(id<MTLCommandBuffer> done, int st_on, id<MTLCounterSampleBuffer> gprof_sb)
+{
+    if (gpu_word && done.status == MTLCommandBufferStatusCompleted
+        && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
+        u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+        atomic_fetch_add(gpu_word, cb_ns);
+        if (gprof_sb) {
+            atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
+            atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
+        }
+        if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+    }
+}
+
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
@@ -1836,15 +1850,8 @@ static NTSTATUS submit(void *p)
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
-                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                    atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) {
-                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
-                                    }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+                                } else {
+                                    mfx_note_gpu_time(done, st_on, gprof_sb);
                                 }
                             }];
                             attach_residency(mfx_cb);
@@ -1998,15 +2005,8 @@ static NTSTATUS submit(void *p)
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
-                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                    atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) {
-                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
-                                    }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+                                } else {
+                                    mfx_note_gpu_time(done, st_on, gprof_sb);
                                 }
                             }];
                             attach_residency(mfx_cb);
@@ -2183,15 +2183,8 @@ static NTSTATUS submit(void *p)
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                         log_encoder_infos(done.error);
                                     }
-                                } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                                           && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-                                    u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
-                                    atomic_fetch_add(gpu_word, cb_ns);
-                                    if (gprof_sb) {
-                                        atomic_fetch_add(&gprof_accum[GPROF_CB_WALL_NS], cb_ns);
-                                        atomic_fetch_add(&gprof_accum[GPROF_MFX_WALL_NS], cb_ns);
-                                    }
-                                    if (st_on) stats_note_gpu_span(done.GPUStartTime, done.GPUEndTime);
+                                } else {
+                                    mfx_note_gpu_time(done, st_on, gprof_sb);
                                 }
                             }];
                             attach_residency(mfx_cb);
