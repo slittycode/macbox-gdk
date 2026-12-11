@@ -145,7 +145,7 @@ def parse_run_log(path):
                 data["mem_breakdowns"].append(line)
             elif "long frame" in line:
                 data["long_frames"].append(line)
-            elif "command buffer failed" in line or "Insufficient Memory" in line:
+            elif re.search(r"\bcommand buffer(?: \d+(?: \([^\n]*\))?)? failed\b", line) or "Insufficient Memory" in line:
                 data["errors"].append(line)
     return data
 
