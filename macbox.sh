@@ -103,7 +103,6 @@ case "$1" in
         export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
         export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
         export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
-        PC_ARGS=""
         PC_JOBS=""
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -339,14 +338,8 @@ if [ -z "$PRESET" ]; then
     AUTO_PRESET=1
 fi
 
-# Pass 2: parse all flags and collect positional args (title.exe + optional -- title-args).
-POS_ARGS=""
-set -- "$@"
-# Store remaining positional arguments in a clean positional list via a second shift loop.
+# Pass 2: parse flags and leave optional title arguments in the positional list.
 TARGET_EXE=""
-EXTRA_COUNT=0
-
-# Use a temporary newline-free argument array via eval-safe positional rebuild.
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)

@@ -86,7 +86,6 @@ fi
 # RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
 # frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
