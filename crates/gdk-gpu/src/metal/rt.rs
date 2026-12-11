@@ -253,7 +253,7 @@ impl Metal {
     /// keeping PR #85's compaction test working.
     #[cfg(test)]
     pub(crate) fn rt_compact_blas(&self, handle: Handle, sync: bool) -> Option<Blas> {
-        let sz_buf = self.new_buffer(64).ok()?;
+        let sz_buf = self.new_buffer(64)?;
         let ok_q = self.rt_compact_query(&[handle], sz_buf.handle, 0, true).is_some();
         // SAFETY: `rt_compact_query(..., sync=true)` completed above.
         let compact_sz = if ok_q { unsafe { *(sz_buf.cpu as *const u64) } } else { 0 };
