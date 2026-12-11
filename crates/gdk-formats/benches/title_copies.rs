@@ -10,6 +10,13 @@ use std::time::Instant;
 
 use gdk_formats::extents::Extents;
 
+#[path = "common/world.rs"]
+mod world;
+use world::{Lcg, copies};
+#[path = "common/windows.rs"]
+mod window_data;
+use window_data::windows;
+
 /// A world's copies, ~9,000 over 40 regions, every list asking for each.
 const COPIES: usize = 9_000;
 /// The regions copies sit in: 40 of 256 MiB, below 2^40.
@@ -18,62 +25,6 @@ const REGIONS: u64 = 40;
 const TITLE_COPIES: usize = 80;
 /// Submissions a sample times.
 const BATCH: u32 = 8;
-
-/// A deterministic generator, so every run builds the same copies.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-}
-
-/// Copies clustered as title memory, in `regions` distinct 256 MiB
-/// regions below 2^40: 8 streaming buffers (64–256 MiB), 200 heaps
-/// (1–16 MiB), 1,000 per-draw scratch areas (256 KiB–1 MiB), the rest
-/// ring buffers (64–128 KiB), until `count`.
-fn copies(count: usize, regions: u64, lcg: &mut Lcg) -> Vec<(u64, u64)> {
-    let mut copies = Vec::with_capacity(count);
-    let place = |lcg: &mut Lcg, len: u64| {
-        let region = lcg.next() % regions;
-        let pages = len.div_ceil(1 << 16);
-        let start = (region << 28) + ((lcg.next() % (4096 - pages.min(4096))) << 16);
-        (start, len)
-    };
-    for _ in 0..8 {
-        let len = ((lcg.next() % 192) + 64) << 20;
-        copies.push(place(lcg, len));
-    }
-    for _ in 0..200 {
-        let len = ((lcg.next() % 15) + 1) << 20;
-        copies.push(place(lcg, len));
-    }
-    for _ in 0..1_000 {
-        let len = ((lcg.next() % 768) + 256) << 10;
-        copies.push(place(lcg, len));
-    }
-    while copies.len() < count {
-        let len = ((lcg.next() % 64) + 64) << 10;
-        copies.push(place(lcg, len));
-    }
-    copies
-}
-
-/// The small copies a submission's title steps write into title memory:
-/// few to 64 KiB, wherever the title's buffers sit in it.
-fn windows(lcg: &mut Lcg) -> Vec<(usize, usize)> {
-    (0..TITLE_COPIES)
-        .map(|_| {
-            let at = (lcg.next() % (REGIONS << 28)) as usize;
-            let len = (((lcg.next() % 61) + 4) << 10) as usize;
-            (at, at + len)
-        })
-        .collect()
-}
 
 /// gdk-gpu's `Ranges` (private there): byte ranges `[from, to)`, in
 /// order and apart, the same shape per entry. What a title copy does to
@@ -137,7 +88,7 @@ fn run(
                 let &(start, len) = &world[*key];
                 *have = Ranges::whole(start as usize, (start + len) as usize);
             }
-            let windows = windows(lcg);
+            let windows = windows(lcg, TITLE_COPIES, REGIONS);
             let started = Instant::now();
             if way == Way::Scan {
                 // Before the index: every copy, whatever the bytes can be in.
@@ -211,7 +162,7 @@ fn main() {
     for (key, &(start, len)) in world.iter().enumerate() {
         extents.flushed(key, start as usize, (start + len) as usize);
     }
-    let checked = windows(&mut lcg);
+    let checked = windows(&mut lcg, TITLE_COPIES, REGIONS);
     let mut visits = 0usize;
     for &(from, to) in &checked {
         for (_, have) in scan_map.values_mut() {
