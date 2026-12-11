@@ -28,3 +28,5 @@ Store caches, captures, recordings and shader output outside the source tree. Co
 The pre-commit hook checks staged files. Run `cargo xtask policy` to inspect the working tree, including non-ignored untracked files. The checker inspects Git file modes, UTF-8, file sizes, encoded data, long decimal byte arrays, fingerprint-shaped Rust strings and media markers. Optionally set `MACBOX_POLICY_TERMS` to an external UTF-8 file with one restricted identifier per line. Keep the restricted inventory outside version control.
 
 Review the origin of fixtures, short numeric tables and platform interfaces before distribution. Automated checks cannot establish authorship or permission. See [source provenance](provenance.md).
+
+<!-- report-policy review-event test; this branch is never merged -->
