@@ -427,15 +427,8 @@ cleanup() {
         kill -TERM "$RUN_PID" 2>/dev/null || true
         sleep 1
     fi
-    # Ensure any child gdk-run.exe started by this harness exits cleanly on timed runs
-    if [ "$DURATION" -gt 0 ]; then
-        GDK_PID="$(pgrep -f 'gdk-run\.exe' | head -n 1 || true)"
-        if [ -n "$GDK_PID" ]; then
-            kill -TERM "$GDK_PID" 2>/dev/null || true
-            sleep 1
-            kill -KILL "$GDK_PID" 2>/dev/null || true
-        fi
-    fi
+    # Do not signal a process found by name: it may belong to a different
+    # MacBox session. RUN_PID is the launcher this harness actually started.
     echo "profile-harness: generating report..."
     analyze_profile "$OUT" || true
 }
