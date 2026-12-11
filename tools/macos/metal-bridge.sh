@@ -5339,9 +5339,11 @@ static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, 
     dispatch_semaphore_signal(sem);
     if (!ok && is_transient_compiler_error(err)) {
         pthread_mutex_lock(&compiler_retry_lock);
-        for (int retry = 0; !ok && retry < 2 && is_transient_compiler_error(err); retry++) {
-            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s archive add (%d/2)\n", kind_name, retry + 1);
-            usleep((useconds_t)(100000u << retry));
+        for (int retry = 0; !ok && retry < 5 && is_transient_compiler_error(err); retry++) {
+            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s archive add (%d/5)\n", kind_name, retry + 1);
+            useconds_t wait = (useconds_t)(100000u << retry);
+            if (wait > 1000000u) wait = 1000000u;
+            usleep(wait);
             err = nil;
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             ok = build(&err);
@@ -5353,6 +5355,14 @@ static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, 
     atomic_fetch_sub(&hud_compiles_active, 1);
     if (out_error) *out_error = err;
     return ok;
+}
+
+static dispatch_group_t prebuild_inflight_group(void)
+{
+    static dispatch_group_t g;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g = dispatch_group_create(); });
+    return g;
 }
 
 static void prebuild_serialize_detached(int kind, id<MTLBinaryArchive> archive, NSMutableArray<archive_add_block> *unsaved, int count)
@@ -5450,10 +5460,12 @@ static BOOL prebuild_archive_add(int kind, const char *kind_name,
         s->archive = nil;
         s->unsaved = nil;
         s->count = 0;
+        dispatch_group_enter(prebuild_inflight_group());
     }
     pthread_mutex_unlock(&s->lock);
     if (done_archive) {
         prebuild_serialize_detached(kind, done_archive, done_unsaved, done_count);
+        dispatch_group_leave(prebuild_inflight_group());
     }
     return YES;
 }
@@ -5477,6 +5489,7 @@ static void prebuild_flush_all_slots(void)
             }
         }
     }
+    dispatch_group_wait(prebuild_inflight_group(), DISPATCH_TIME_FOREVER);
 }
 
 static NTSTATUS make_pipeline(void *p)
@@ -5871,6 +5884,10 @@ static NTSTATUS make_graphics(void *p)
                     d.binaryArchives = nil;
                     int has_color = 0;
                     for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                    if (payload / vertex_output / 3 * 3 < 3) {
+                        SAY(a->err, "geometry emulation: a %ld-byte vertex leaves no triangle in %ld payload bytes", vertex_output, payload);
+                        return 0;
+                    }
                     if (prebuild_mode() && archive_write_enabled() && fragment && has_color) {
                         if (!prebuild_archive_add(ARCHIVE_KIND_GEOM, "geom",
                             ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
