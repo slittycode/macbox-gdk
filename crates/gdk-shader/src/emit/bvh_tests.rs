@@ -588,47 +588,11 @@ fn build_with(wide: bool, memory: bool, mac: lower::Mac) -> HostShader {
     );
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        view_marks: false,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower");
-    let shader = HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    };
+    let shader = crate::emit::test_host_shader(lowered, HwStage::Cs);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");

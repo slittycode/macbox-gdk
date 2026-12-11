@@ -161,27 +161,13 @@ fn barriers(body: &[u32], threads: u32, host_wave32: bool, on: bool) -> usize {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
         narrow_waves: host_wave32,
-        halves_local: Default::default(),
         mac: Mac {
             halves_order: on,
             ..Default::default()
         },
         host_wave32,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower")
     .split_barriers
@@ -216,27 +202,13 @@ fn the_barrier_is_written() {
     let io = io::raise(&p, &native).unwrap();
     let lower = |on: bool| {
         lower::lower(&lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-            view_marks: false,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
             narrow_waves: true,
-            halves_local: Default::default(),
             mac: Mac {
                 halves_order: on,
                 ..Default::default()
             },
             host_wave32: true,
+            ..lower::Parts::for_test(&native, &p, &st, &io, &res)
         })
         .expect("lower")
     };

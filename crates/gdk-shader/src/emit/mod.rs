@@ -696,6 +696,32 @@ pub struct HostShader {
     pub msl: Option<(String, [u32; 3])>,
 }
 
+/// A lowered shader for synthetic host tests without static sampler bindings.
+#[cfg(all(test, windows))]
+fn test_host_shader(l: lower::Lowered, stage: HwStage) -> HostShader {
+    HostShader {
+        stage,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_srv_bytes: l.root_srv_bytes,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        heap_domains: l.heap_domains,
+        view_marks: l.view_marks,
+        host_reads: Default::default(),
+        msl: None,
+    }
+}
+
 impl HostShader {
     /// Bindless `ResourceHeap` read domain mask (`1=buf, 2=tex, 3=both`).
     #[inline]

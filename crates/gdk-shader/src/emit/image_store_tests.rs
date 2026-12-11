@@ -137,47 +137,8 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        view_marks: false,
-    })?;
-    Ok(HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
-    })
+    let lowered = lower::lower(&lower::Parts::for_test(native, &p, &st, &io, &res))?;
+    Ok(crate::emit::test_host_shader(lowered, HwStage::Cs))
 }
 
 /// The program lowered and validated.

@@ -221,27 +221,12 @@ fn lowered(native: &NativeProgram, quad_swap: bool) -> lower::Lowered {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, native).unwrap();
     lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
         outputs: vec![target],
-        prims: vec![],
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac: Mac {
             quad_swap,
             ..Mac::default()
         },
-        view_marks: false,
+        ..lower::Parts::for_test(native, &p, &st, &io, &res)
     })
     .unwrap()
 }

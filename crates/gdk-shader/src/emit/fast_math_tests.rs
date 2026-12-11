@@ -326,24 +326,8 @@ fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
     lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
-        outputs: vec![],
-        prims: vec![],
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
-        host_wave32: false,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lowers")
 }

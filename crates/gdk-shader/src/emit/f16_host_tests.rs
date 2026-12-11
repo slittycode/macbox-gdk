@@ -637,24 +637,8 @@ fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        view_marks: false,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-        atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
         mac,
+        ..lower::Parts::for_test(&native, &p, &st, &io, &res)
     })
     .expect("lower")
 }
@@ -859,47 +843,11 @@ mod gpu {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io::raise");
         let l = lower::lower(&lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-            view_marks: false,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
-            host_wave32: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
             mac,
+            ..lower::Parts::for_test(&native, &p, &st, &io, &res)
         })
         .expect("lower");
-        let shader = HostShader {
-            stage: HwStage::Cs,
-            dxil: l.dxil,
-            user_data: l.user_data,
-            samplers: l.samplers,
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_srv_bytes: l.root_srv_bytes,
-            memory: l.memory,
-            memory_writes: l.memory_writes,
-            writes_title_memory: l.writes_title_memory,
-            view_addresses: l.view_addresses,
-            heap: l.heap,
-            heap_writes: l.heap_writes,
-            heap_domains: l.heap_domains,
-            view_marks: l.view_marks,
-            host_reads: Default::default(),
-            msl: None,
-        };
+        let shader = crate::emit::test_host_shader(l, HwStage::Cs);
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
         {

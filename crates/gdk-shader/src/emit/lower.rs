@@ -245,6 +245,35 @@ pub(crate) struct Parts<'a> {
     pub mac: Mac,
 }
 
+#[cfg(test)]
+impl<'a> Parts<'a> {
+    /// Common defaults for synthetic tests; each test overrides what it needs.
+    pub(crate) fn for_test(
+        native: &'a NativeProgram,
+        p: &'a Program,
+        st: &'a Structured,
+        io: &'a Io,
+        res: &'a Resources,
+    ) -> Self {
+        Self {
+            native, p, st, io, res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            host_wave32: false,
+            narrow_waves: false,
+            halves_local: Default::default(),
+            mac: Default::default(),
+        }
+    }
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),

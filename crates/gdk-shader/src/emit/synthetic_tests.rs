@@ -105,29 +105,12 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
     };
     let lowered = lowered(&native)?;
     Ok(HostShader {
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
         static_samplers: lowered
             .samplers
             .iter()
             .map(|&w| super::StaticSampler::from_words(w))
             .collect(),
-        samplers: lowered.samplers,
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_srv_bytes: lowered.root_srv_bytes,
-        memory: lowered.memory,
-        memory_writes: lowered.memory_writes,
-        writes_title_memory: lowered.writes_title_memory,
-        view_addresses: lowered.view_addresses,
-        heap: lowered.heap,
-        heap_writes: lowered.heap_writes,
-        heap_domains: lowered.heap_domains,
-        view_marks: lowered.view_marks,
-        host_reads: Default::default(),
-        msl: None,
+        ..crate::emit::test_host_shader(lowered, HwStage::Cs)
     })
 }
 
@@ -136,26 +119,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, native).expect("io::raise");
-    lower::lower(&lower::Parts {
-        native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-        atomic_locks: false,
-        atomic_lock_rounds: false,
-            atomic_umax: false,
-        bias_as_gradients: false,
-        host_wave32: false,
-        narrow_waves: false,
-        halves_local: Default::default(),
-        mac: Default::default(),
-        view_marks: false,
-    })
+    lower::lower(&lower::Parts::for_test(native, &p, &st, &io, &res))
 }
 
 /// The first texel of a footprint (see `Lower::gather_first`).
@@ -929,24 +893,9 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
         let io = io::raise(&p, native).expect("io");
         let l = lower::lower(&lower::Parts {
-            native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
             inputs,
             outputs,
-            prims: Vec::new(),
-            mesh_stride: 0,
-            atomic_locks: false,
-            atomic_lock_rounds: false,
-            atomic_umax: false,
-            bias_as_gradients: false,
-            narrow_waves: false,
-            halves_local: Default::default(),
-            mac: Default::default(),
-            host_wave32: false,
-            view_marks: false,
+            ..lower::Parts::for_test(native, &p, &st, &io, &res)
         })
         .expect("lower");
         if let Ok(mut v) =
@@ -956,25 +905,8 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         HostShader {
-            stage: native.stage,
-            dxil: l.dxil,
-            user_data: l.user_data,
-            samplers: l.samplers,
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_srv_bytes: l.root_srv_bytes,
-            memory: l.memory,
-            memory_writes: l.memory_writes,
-            writes_title_memory: l.writes_title_memory,
-            view_addresses: l.view_addresses,
-            heap: l.heap,
-            heap_writes: l.heap_writes,
-            heap_domains: l.heap_domains,
             view_marks: false,
-            host_reads: Default::default(),
-            msl: None,
+            ..crate::emit::test_host_shader(l, native.stage)
         }
     };
 
