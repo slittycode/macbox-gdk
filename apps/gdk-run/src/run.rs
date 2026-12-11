@@ -305,6 +305,8 @@ pub fn run(
     install_console_ctrl_shutdown();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
+    // Before the title runs: `MACBOX_MUTE=1` silences its audio output.
+    gdk_hle::modules::audio::mute::start();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

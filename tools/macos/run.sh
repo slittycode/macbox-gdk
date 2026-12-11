@@ -12,6 +12,8 @@
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
+# Like every variable set here, MACBOX_MUTE=1 (silence the title's audio,
+# for automated runs) reaches gdk-run.exe through Wine's environment.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"

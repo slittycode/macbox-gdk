@@ -78,6 +78,8 @@ Logging & Debugging:
   --stats <0|1|2|3>               Metal telemetry level (0=off, 2=GPU/CPU breakdown, 3=per-shader)
   --log <off|error|warn|info|debug|trace>  Log level (MACBOX_LOG)
   --quiet                         Shorthand for --stats 0 --log error
+  --mute                          Silence the title's audio output, e.g. for automated runs
+                                  (MACBOX_MUTE=1)
   --diagnostics                   Build with the diagnostics Cargo feature
   --dry-run                       Print resolved env vars and command without launching
 EOF
@@ -198,6 +200,7 @@ ENV_MOUSE_SENS=""
 ENV_MOUSE_DEADZONE=""
 ENV_STEER_RAMP=""
 ENV_PREWARM=""
+ENV_MUTE=""
 
 require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
@@ -474,6 +477,8 @@ while [ $# -gt 0 ]; do
             ENV_DIAGNOSTICS="1"; shift ;;
         --prewarm)
             ENV_PREWARM="1"; shift ;;
+        --mute)
+            ENV_MUTE="1"; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --)
@@ -575,6 +580,7 @@ export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
 export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
 export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
 export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
+export_if_set MACBOX_MUTE "$ENV_MUTE"
 if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
     echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
     echo "macbox: prewarm: 'host pipelines all made' is logged after every batch; wait at the title screen until it stops"
