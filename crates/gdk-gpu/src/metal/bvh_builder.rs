@@ -469,7 +469,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 }
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
-    shadow_build_batch(count, descs);
+    shadow_build_batch(count, descs, BATCHED_DESC_STRIDE);
     if hw_rt_all_enabled() {
         return;
     }
@@ -488,7 +488,7 @@ pub extern "system" fn rehydrate(
     descs: *const u8,
     cpu: *const u64,
 ) -> i32 {
-    shadow_build_batch(count, descs);
+    shadow_build_batch(count, descs, std::mem::size_of::<D3d12BuildDesc>());
     let orig = ORIG_REHYDRATE.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
@@ -518,17 +518,25 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
     }
 }
 
-fn shadow_build_batch(count: u32, descs: *const u8) {
+/// Bytes per entry of the batched build call's array: the D3D12 build
+/// description (48 bytes) followed by the batch's own fields (post-build
+/// information count and pointer, and two reserved words). Rehydration
+/// passes plain build descriptions.
+const BATCHED_DESC_STRIDE: usize = 80;
+
+/// Shadows `count` build descriptions laid out `stride` bytes apart, each
+/// starting with a `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`.
+fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
     let Some(m) = super::metal() else { return };
     if descs.is_null() || count == 0 || !m.supports_raytracing() {
         return;
     }
-    let total_bytes = (count as usize).saturating_mul(std::mem::size_of::<D3d12BuildDesc>());
-    if !is_readable(descs as u64, total_bytes) {
+    let total_bytes = (count as usize).saturating_mul(stride);
+    if stride < std::mem::size_of::<D3d12BuildDesc>() || !is_readable(descs as u64, total_bytes) {
         return;
     }
-    let slice = unsafe { std::slice::from_raw_parts(descs.cast::<D3d12BuildDesc>(), count as usize) };
-    for d in slice {
+    for i in 0..count as usize {
+        let d = &unsafe { descs.add(i * stride).cast::<D3d12BuildDesc>().read_unaligned() };
         if d.dest_va == 0 || d.inputs.num_descs == 0 {
             continue;
         }
