@@ -128,11 +128,13 @@ static NTSTATUS submit(void *p)
         u64 cur_pass_o[52];
         int has_cur_pass = 0, skip_next_pass = 0;
         // Direct dispatch for uncounted single-record indirect compute (`o[5] == 0 && records == 1`):
-        // avoids GPU clamp_batch + MTLFence compute encoder splits (`=1` default, `=2` fence split on dirty, `=0` off).
+        // avoids GPU clamp_batch overhead while synchronizing indirect argument buffers across
+        // compute writes on Apple Silicon (`=3` default: fence split on dirty+barrier only,
+        // `=2` fence split on dirty+barrier/pipe-switch, `=1` no fence split, `=0` off).
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
             const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && v[0]) ? atoi(v) : 1;
+            direct_ind_c = (v && v[0]) ? atoi(v) : 3;
         }
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;
@@ -465,7 +467,9 @@ static NTSTATUS submit(void *p)
                 if (o[0] == 2) {
                     COMPUTE
                     if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
-                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                        if (compute_wrote_since_enc
+                            && ((direct_ind_c == 2 && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8])))
+                                || (direct_ind_c == 3 && ind_c_saw_barrier))) {
                             END_COMPUTE
                             COMPUTE
                         } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {

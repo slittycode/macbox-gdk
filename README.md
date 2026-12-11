@@ -99,7 +99,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 | `MACBOX_SAMPLER_REDUCTION` | `0`, `1` | `1` | Map D3D12 minimum/maximum sampler filters (depth pyramids) to Metal's `reductionMode` on macOS 26+; `0` always averages, as before. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipelines TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merges consecutive compatible render passes to cut Metal encoder overhead. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Dispatches single-record uncounted indirect compute directly without GPU clamp/fence splits. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Dispatches single-record uncounted indirect compute directly (`3`: fence-split only after compute write + buffer barrier, `2`: also on pipeline switch, `1`: no fence split, `0`: off). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Number of async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` | `0`, `1` | `1` | Preserves enqueue order for held DirectStorage reads into physical pages. |
 | `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Honors DirectStorage queues created with auto-submit disabled. |
@@ -260,7 +260,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_RES_BARRIER` | `0`, `1` | `1` | Resource-scoped Metal barriers instead of global barriers where safe. |
 | `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipeline TBDR render passes on Apple Silicon. |
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Direct dispatch for single-record uncounted indirect compute. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Direct dispatch for single-record uncounted indirect compute (`3`: barrier-only fence split, `2`: dirty+pipe-switch fence split, `1`: no fence split, `0`: off). |
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |

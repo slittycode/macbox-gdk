@@ -158,7 +158,10 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 1
+# 3: fence-split direct indirect compute only after a buffer-affecting K_BARRIER
+# following a compute write (synchronizes GPU indirect argument buffer reads
+# without the per-pipeline-switch fence overhead of =2).
+d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
