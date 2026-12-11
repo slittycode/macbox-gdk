@@ -2226,7 +2226,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint count0, fps_chars, count1, count2;\n"
     "    uchar chars[96];\n"
     "};\n"
-    "constant uchar kHudGlyphs[53][7] = {\n"
+    "constant uchar kHudGlyphs[55][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -2280,6 +2280,8 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F},\n" // 50: z
     "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 51: K
     "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 52: B
+    "    {0x02,0x04,0x08,0x08,0x08,0x04,0x02},\n" // 53: (
+    "    {0x08,0x04,0x02,0x02,0x02,0x04,0x08},\n" // 54: )
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -2297,7 +2299,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 53u) return false;\n"
+    "    if (g >= 55u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -2403,6 +2405,8 @@ static uint8_t hud_char_code(char ch)
     case 'z': return 50;
     case 'K': return 51;
     case 'B': return 52;
+    case '(': return 53;
+    case ')': return 54;
     default:
         // Capitals without a glyph of their own show as small letters.
         if (ch >= 'A' && ch <= 'Z') return hud_char_code((char)(ch - 'A' + 'a'));
@@ -2417,7 +2421,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     static u64 ts[128];
     static uint8_t fw[128];
     static int head = 0, count = 0;
-    static double disp_fps = -1.0, disp_ms = -1.0;
+    static double disp_fps = -1.0, disp_ms = -1.0, disp_real = -1.0;
     static int disp_fg = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
     static u64 last_update = 0, last_sys_update = 0;
@@ -2452,7 +2456,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             if (samples >= 2 && now > oldest && total_frames > 0) {
                 double dt = (double)(now - oldest) * 1e-9;
                 disp_fps = (double)total_frames / dt;
-                disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
+                // Each sample is one title frame (with its interpolated one, if any).
+                disp_real = (double)(samples - 1) / dt;
+                disp_ms = (disp_real > 0.01) ? (1000.0 / disp_real) : 999.9;
                 last_update = now;
                 if (stats_enabled()) {
                     if (gstats.hud_samples == 0 || disp_fps < gstats.hud_min_fps) gstats.hud_min_fps = disp_fps;
@@ -2496,17 +2502,24 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    char row0[32], row1[32];
+    char row0[40], row1[32];
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        fps_len = snprintf(row0, sizeof(row0), "%4.1f FPS", f);
-        if (fps_len < 0) fps_len = 8;
+        double r = disp_real > 999.9 ? 999.9 : disp_real;
+        // Shown frames, and while frame generation interpolates, the title's
+        // own ("real"); the time is the title's frame time.
+        int interp = disp_fg && r > 0.0 && f > r * 1.15;
+        fps_len = snprintf(row0, sizeof(row0), "%.0f FPS", f);
+        if (fps_len < 0) fps_len = 6;
         if (fps_len > 12) fps_len = 12;
-        snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "%s | %4.1f ms", disp_fg ? " FG" : "", m);
+        if (interp)
+            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " FG (%.0f real) | %4.1f ms", r, m);
+        else
+            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, " | %4.1f ms", m);
     } else {
-        snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
+        snprintf(row0, sizeof(row0), "-- FPS | --.- ms");
     }
     if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
         double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
