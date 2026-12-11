@@ -2101,6 +2101,7 @@ const CHUNK_BYTES: usize = 2 << 20;
 const MAX_POOLED_CHUNKS: usize = 16;
 const MAX_POOLED_CHUNKS_BIG: usize = 32;
 const MAX_POOLED_CHUNKS_TIGHT: usize = 8;
+const STAGING_WORKING_SET_THRESHOLD: u64 = 16 << 30;
 /// Large pooled staging chunk size (16 MiB) for oversized texture uploads
 /// (`2 MiB < bytes <= 16 MiB`) and large parallel detile buckets on non-tight
 /// hosts so streaming bursts reuse pre-faulted, already-resident Metal buffers
@@ -2136,23 +2137,28 @@ static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
 static FREE_LARGE: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
 static FREE_SMALL: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
 
+/// Keep the explicit tight cap and back off to the normal cap under pressure.
+fn standard_staging_cap(working_set: u64, tight: bool, pressured: bool) -> usize {
+    if tight {
+        MAX_POOLED_CHUNKS_TIGHT
+    } else if working_set > STAGING_WORKING_SET_THRESHOLD && !pressured {
+        MAX_POOLED_CHUNKS_BIG
+    } else {
+        MAX_POOLED_CHUNKS
+    }
+}
+
 /// The free pool chunks of `len` bytes return to, and its size limit.
 fn pool(len: usize) -> Option<(&'static Mutex<Vec<RawChunk>>, usize)> {
-    let big_host = !tight_staging_pools()
-        && super::working_set() >= (24u64 << 30)
-        && !under_memory_pressure();
+    let tight = tight_staging_pools();
+    let ws = super::working_set();
     match len {
         CHUNK_BYTES => {
-            let cap = if tight_staging_pools() {
-                MAX_POOLED_CHUNKS_TIGHT
-            } else if big_host {
-                MAX_POOLED_CHUNKS_BIG
-            } else {
-                MAX_POOLED_CHUNKS
-            };
-            Some((&FREE_CHUNKS, cap))
+            let pressured = !tight && ws > STAGING_WORKING_SET_THRESHOLD && under_memory_pressure();
+            Some((&FREE_CHUNKS, standard_staging_cap(ws, tight, pressured)))
         }
-        LARGE_CHUNK_BYTES if !tight_staging_pools() => {
+        LARGE_CHUNK_BYTES if !tight => {
+            let big_host = ws >= (24u64 << 30) && !under_memory_pressure();
             let cap = if big_host { MAX_POOLED_LARGE_BIG } else { MAX_POOLED_LARGE };
             Some((&FREE_LARGE, cap))
         }
@@ -3576,6 +3582,17 @@ fn tracked_span_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_staging_capacity_uses_strict_working_set_threshold() {
+        let threshold = 16u64 << 30;
+        assert_eq!(standard_staging_cap(threshold - 1, false, false), 16);
+        assert_eq!(standard_staging_cap(threshold, false, false), 16);
+        assert_eq!(standard_staging_cap(threshold + 1, false, false), 32);
+        assert_eq!(standard_staging_cap(threshold + 1, false, false) * CHUNK_BYTES, 64 << 20);
+        assert_eq!(standard_staging_cap(threshold + 1, true, false), 8);
+        assert_eq!(standard_staging_cap(threshold + 1, false, true), 16);
+    }
 
     #[test]
     fn tracked_span_skips_trimmed_leading_mips_and_covers_all_active_slices() {

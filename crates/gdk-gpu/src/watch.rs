@@ -2157,7 +2157,7 @@ fn hot_open_with_default(value: Option<&str>, default_metal: bool) -> Option<u32
 }
 
 /// Takes of an open page after which it is guarded again.
-const RECHECK: u32 = 180;
+const RECHECK: u32 = 360;
 
 /// Pages open now, and since the last frame line pages opened and closed
 /// and takes of open pages.
@@ -5330,12 +5330,16 @@ pub(crate) mod tests {
         let _ = Tracked::take_many(&reqs);
         assert!(writable(p + PAGE), "consecutive-frame dynamic page opened by take_many");
         assert!(read_only(p) && read_only(p + 2 * PAGE), "cold neighbors stay guarded");
-        for _ in 0..RECHECK {
+        for _ in 1..360 {
             let r = Tracked::take_many(&reqs);
             assert_eq!(r[0].0, [(p + PAGE, p + 2 * PAGE)]);
             assert_eq!(r[1].0, [(p + PAGE, p + 2 * PAGE)]);
         }
-        assert!(read_only(p + PAGE), "re-guarded after RECHECK takes");
+        assert!(writable(p + PAGE), "still open just before recheck");
+        let r = Tracked::take_many(&reqs);
+        assert_eq!(r[0].0, [(p + PAGE, p + 2 * PAGE)]);
+        assert_eq!(r[1].0, [(p + PAGE, p + 2 * PAGE)]);
+        assert!(read_only(p + PAGE), "re-guarded on the 360th take");
         assert!(a.clean() && b.clean());
         Tracked::drop_many(vec![a, b]);
         assert!(writable(p) && writable(p + PAGE) && writable(p + 2 * PAGE), "drop_many opened all pages");
