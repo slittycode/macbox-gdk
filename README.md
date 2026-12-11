@@ -80,6 +80,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / RAM HUD pill in the top-left corner (`0` hides it). |
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Directory for translated DXIL/shader caches. Keep on a fast local SSD. |
 | `MACBOX_METAL_CACHE` | path | `~/Library/Caches/macbox-gdk/metal-cache` | Directory for Metal IR and sharded `MTLBinaryArchive` pipeline caches. Keep on a fast local SSD. |
+| `MACBOX_PRUNE_CACHE` | `0`, `1` | `0` | Opt into age-based Metal archive cleanup at launch. This also removes old `gpuarchiver-*` directories shared with other Wine/Metal processes; stop those processes first. Age does not prove a cache is unused, and removed caches may need to be rebuilt. |
 | `MACBOX_DATA_DIR` | path | external runtime dir | Directory for title save data and persistent storage (must be outside this repo). |
 
 ### Advanced Performance, Shader & Memory Switches
