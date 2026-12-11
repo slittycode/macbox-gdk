@@ -8,6 +8,17 @@
 
 use std::sync::OnceLock;
 
+/// Cache an opt-in switch and report it once when enabled.
+fn enabled_once(cache: &OnceLock<bool>, name: &str, report: impl FnOnce()) -> bool {
+    *cache.get_or_init(|| {
+        let on = setting(std::env::var(name).ok().as_deref(), false);
+        if on {
+            report();
+        }
+        on
+    })
+}
+
 /// Whether pixel programs that ask for the depth test before the shader
 /// get DXIL's early depth-stencil flag
 /// (`gdk_shader::emit::Options::early_depth`): by default under Wine
@@ -89,14 +100,8 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// `MACBOX_HALVES_SHARED_LDS=1`.
 pub(crate) fn lds_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_LDS_ORDER").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_LDS_ORDER=1: one-wave64 groups that share LDS get group barriers where every lane runs, when that orders the LDS exactly"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_LDS_ORDER", || {
+        tracing::info!("MACBOX_HALVES_LDS_ORDER=1: one-wave64 groups that share LDS get group barriers where every lane runs, when that orders the LDS exactly");
     })
 }
 
@@ -109,14 +114,8 @@ pub(crate) fn lds_order() -> bool {
 /// answered by the reader's half with `MACBOX_HALVES_LOCAL=1`.
 pub(crate) fn exchange() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_EXCHANGE").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_EXCHANGE=1: lane reads across 32-lane halves are handed over through group-shared memory where every lane runs"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_EXCHANGE", || {
+        tracing::info!("MACBOX_HALVES_EXCHANGE=1: lane reads across 32-lane halves are handed over through group-shared memory where every lane runs");
     })
 }
 
@@ -131,14 +130,8 @@ pub(crate) fn exchange() -> bool {
 /// made, as in macOS port, where the read would otherwise be refused.
 pub(crate) fn across() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_ACROSS").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_ACROSS=1: reads across 32-lane halves are handed over where every lane of the group runs together, before half-local reads answer them"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_ACROSS", || {
+        tracing::info!("MACBOX_HALVES_ACROSS=1: reads across 32-lane halves are handed over where every lane of the group runs together, before half-local reads answer them");
     })
 }
 
@@ -152,14 +145,8 @@ pub(crate) fn across() -> bool {
 /// holding up a group barrier, measured on D3DMetal.
 pub(crate) fn lds_rounds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_LDS_ROUNDS").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_LDS_ROUNDS=1: one-wave64 groups that share LDS across loop rounds get group barriers where every thread that has not ended meets, when that orders the LDS exactly"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_LDS_ROUNDS", || {
+        tracing::info!("MACBOX_HALVES_LDS_ROUNDS=1: one-wave64 groups that share LDS across loop rounds get group barriers where every thread that has not ended meets, when that orders the LDS exactly");
     })
 }
 
@@ -175,14 +162,8 @@ pub(crate) fn lds_rounds() -> bool {
 /// 32-lane halves").
 pub(crate) fn halves_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_ORDER").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_ORDER=1: wave64 compute programs that load a UAV after another lane's store get group barriers where every lane runs together"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_ORDER", || {
+        tracing::info!("MACBOX_HALVES_ORDER=1: wave64 compute programs that load a UAV after another lane's store get group barriers where every lane runs together");
     })
 }
 
@@ -266,14 +247,8 @@ pub(crate) fn fast_flush() -> bool {
 /// refused, where it was kept as the host wave's first lane before.
 pub(crate) fn uniform_strict() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_UNIFORM_STRICT").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_UNIFORM_STRICT", || {
+        tracing::info!("MACBOX_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave");
     })
 }
 
@@ -287,14 +262,8 @@ pub(crate) fn uniform_strict() -> bool {
 /// Exact where it applies; a program it does not make exact stays as it was.
 pub(crate) fn whole_wave() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_HALVES_WHOLE_WAVE").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_HALVES_WHOLE_WAVE=1: the halves' walk opens regions with whole-wave code, and first-lane reads under a narrowed EXEC are handed over, where that is exact"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_HALVES_WHOLE_WAVE", || {
+        tracing::info!("MACBOX_HALVES_WHOLE_WAVE=1: the halves' walk opens regions with whole-wave code, and first-lane reads under a narrowed EXEC are handed over, where that is exact");
     })
 }
 
@@ -326,14 +295,8 @@ pub(crate) fn group_skip() -> bool {
 /// to disable). Exact with zero threadgroup barriers or shared-memory hand-overs.
 pub(crate) fn paired_waves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_PAIRED_WAVES").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MACBOX_PAIRED_WAVES=1: multi-wave64 compute shaders pair console lanes n and n+32 in one 32-lane host wave"
-            );
-        }
-        on
+    enabled_once(&ON, "MACBOX_PAIRED_WAVES", || {
+        tracing::info!("MACBOX_PAIRED_WAVES=1: multi-wave64 compute shaders pair console lanes n and n+32 in one 32-lane host wave");
     })
 }
 
@@ -991,12 +954,8 @@ fn f16_host_match(all: bool, only: &[String], deny: &[String], hex: &str) -> boo
 /// only with `MACBOX_QUAD_SWAP=1`. Exact.
 pub(crate) fn quad_swap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MACBOX_QUAD_SWAP").ok().as_deref(), false);
-        if on {
-            tracing::info!("MACBOX_QUAD_SWAP=1: quad swaps and broadcasts are one quad operation");
-        }
-        on
+    enabled_once(&ON, "MACBOX_QUAD_SWAP", || {
+        tracing::info!("MACBOX_QUAD_SWAP=1: quad swaps and broadcasts are one quad operation");
     })
 }
 
@@ -2356,6 +2315,19 @@ pub(crate) mod tests {
             assert_eq!(setting(Some(""), default), default);
             assert_eq!(setting(Some("yes"), default), default);
         }
+    }
+
+    #[test]
+    fn an_opt_in_switch_is_cached_and_reported_once() {
+        let name = "MACBOX_TEST_OPT_IN_SWITCH";
+        let expected = setting(std::env::var(name).ok().as_deref(), false);
+        let cache = std::sync::OnceLock::new();
+        let reports = std::cell::Cell::new(0);
+        let report = || reports.set(reports.get() + 1);
+        assert_eq!(super::enabled_once(&cache, name, report), expected);
+        assert_eq!(reports.get(), usize::from(expected));
+        assert_eq!(super::enabled_once(&cache, "MACBOX_TEST_OTHER_SWITCH", report), expected);
+        assert_eq!(reports.get(), usize::from(expected));
     }
 
     #[test]
