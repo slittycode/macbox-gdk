@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Optional embedded shader name extracted only when `MACBOX_SNAP_DIR` is active.
+    #[cfg(any(windows, test))]
+    pub(crate) debug_name: Option<String>,
     #[cfg(windows)]
     full_hash: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
@@ -183,6 +186,21 @@ impl Shader {
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(any(windows, test))]
+            debug_name: {
+                #[cfg(windows)]
+                {
+                    if crate::snap::enabled() {
+                        crate::snap::extract_shader_name(bytes)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            },
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
             size: bytes.len(),
@@ -607,6 +625,7 @@ impl Shader {
         Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            debug_name: self.debug_name.clone(),
             full_hash: self.full_hash,
             size: self.size,
             container: Mutex::new(Vec::new()),
@@ -773,6 +792,38 @@ pub(crate) fn stage_hash(this: This, stage: &str) -> Option<u64> {
     }
     let shader = pipeline(this).shaders.iter().find(|s| s.stage == stage)?;
     u64::from_str_radix(&shader.hash, 16).ok()
+}
+
+/// All `(stage, hash_u64)` pairs of `this` pipeline (works on both D3D12 and
+/// Metal without `feature = "diagnostics"`).
+#[cfg(windows)]
+pub(crate) fn all_stage_hashes(this: This) -> Vec<(&'static str, u64)> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .filter_map(|s| u64::from_str_radix(&s.hash, 16).ok().map(|h| (s.stage, h)))
+        .collect()
+}
+
+/// Human-readable label of `this` pipeline's stages (`stage:name_or_hash`
+/// joined by `+`).
+#[cfg(windows)]
+pub(crate) fn stage_label(this: This) -> String {
+    if this.is_null() {
+        return "null".to_owned();
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .map(|s| {
+            let name = s.debug_name.as_deref().unwrap_or(s.hash.as_str());
+            format!("{}:{name}", s.stage)
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// The host pipeline of a title pipeline; `None` if it is skipped, one of its

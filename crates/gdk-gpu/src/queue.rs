@@ -847,6 +847,10 @@ extern "system" fn present(
     // something at the present reads what the flights write; else the
     // picture's copy goes behind them on the GPU (`Host::present`).
     #[cfg(windows)]
+    if !crate::metal::on() {
+        crate::snap::poll_trigger(FRAMES.load(Ordering::Relaxed) + 1);
+    }
+    #[cfg(windows)]
     crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // Publish the draw count alongside the frame number.
@@ -959,6 +963,10 @@ extern "system" fn present(
             crate::resource::host_transition(*o, s);
         }
         crate::resource::host_transition(resource, state);
+        if crate::snap::needs_sync() {
+            crate::host::present_ahead::settle_late(crate::host::present_ahead::S_CAPTURE);
+            crate::snap::on_d3d12_present(frame, host, &texture, state);
+        }
         // The frame recorder's end of a frame (`MACBOX_RECORD`): the
         // picture is in `state` again.
         crate::replay::record::present(frame, Some((&texture, state)), drawn);

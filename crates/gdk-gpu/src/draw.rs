@@ -25,7 +25,7 @@ use crate::pipeline::host::HostPipeline;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
-enum Root {
+pub(crate) enum Root {
     #[default]
     None,
     /// A descriptor table's first descriptor (an address in a heap).
@@ -1525,6 +1525,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.probe_written(list);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.snap_after(list, true, "disp", u64::from(x) * u64::from(y) * u64::from(z));
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -1605,6 +1606,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.snap_after(list, false, "mesh", u64::from(x));
                     true
                 }
                 Err(_) => false,
@@ -2102,12 +2104,31 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.snap_after(list, false, "draw", u64::from(instances));
         }
         if !ran {
             drop_for(Cause::DrawNotRun);
             #[cfg(feature = "diagnostics")]
             dropped(list, self.pipeline, "draw");
         }
+    }
+
+    fn snap_after(&self, list: &HostList, compute: bool, kind_tag: &'static str, work: u64) {
+        if !crate::snap::capturing() {
+            return;
+        }
+        let roots = if compute { &self.compute } else { &self.graphics };
+        crate::snap::record_d3d12_pass(
+            list,
+            self.pipeline as This,
+            compute,
+            kind_tag,
+            work,
+            self.heaps[0],
+            roots,
+            &self.targets,
+            self.depth,
+        );
     }
 
     /// Whether the bound pipeline's geometry shader completes rectangles.
@@ -2197,6 +2218,7 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.snap_after(list, false, "draw_idx", u64::from(instances));
         }
         if !ran {
             drop_for(Cause::DrawNotRun);
@@ -2452,7 +2474,10 @@ impl State {
         }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.snap_after(list, true, "ind_cs", u64::from(max));
         } else {
+            let tag = if kind == MESH { "ind_mesh" } else if kind == INDEXED { "ind_idx" } else { "ind_gfx" };
+            self.snap_after(list, false, tag, u64::from(max));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true

@@ -700,6 +700,24 @@ impl MetalHeap {
         (e.gpu, buf_size, tex)
     }
 
+    /// Number of descriptor slots in this heap twin.
+    #[inline]
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Lock-free diagnostic snapshot of `(gpu, view, metadata, stride)` for slot `index`.
+    pub(crate) fn inspect_slot_entry(&self, index: u32) -> (u64, u64, u64, u32) {
+        let idx = index as usize;
+        if idx >= self.count as usize {
+            return (0, 0, 0, 0);
+        }
+        // SAFETY: `index < self.count`, inside `self.entries` and optional `self.strides`.
+        let e = unsafe { self.entries.add(idx).read_volatile() };
+        let stride = self.strides.as_ref().map_or(0, |s| unsafe { s.at.cast::<u32>().add(idx).read_volatile() });
+        (e.gpu, e.view, e.metadata, stride)
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;

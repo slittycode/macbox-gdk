@@ -223,6 +223,9 @@ pub(crate) fn wait_reason(frame: u64) -> Option<usize> {
     if crate::capture::wanted(frame) || crate::capture::listed(frame) || crate::capture::has_targets() {
         return Some(S_CAPTURE);
     }
+    if crate::snap::needs_sync() {
+        return Some(S_CAPTURE);
+    }
     let _ = frame;
     if crate::replay::record::on() {
         Some(S_RECORD)
