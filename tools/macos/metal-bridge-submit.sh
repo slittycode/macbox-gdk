@@ -3782,6 +3782,9 @@ static NTSTATUS make_view(void *p)
                                          swizzle:s];
         }
         if (!v) return 0;
+        // An argument buffer names the view itself by resource ID.
+        make_resident(v);
+        commit_residency_added_now();
         a->resource_id = v.gpuResourceID._impl;
         a->handle = hand_out(v);
         a->ok = 1;

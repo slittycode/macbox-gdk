@@ -4398,14 +4398,15 @@ static NTSTATUS release_handle(void *p)
     struct release_args *a = p;
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-        // Heap-backed resources stay resident via their owning MTLHeap, and
-        // texture views stay resident via their parent (typed buffer views are
-        // added individually because argument buffers name their resource ID).
+        // Heap-backed resources stay resident via their owning MTLHeap, while
+        // both texture views (parentTexture) and typed buffer views (buffer)
+        // have their own indirect resource IDs and residency lifetime separate
+        // from the parent's allocation counters.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
         id<MTLTexture> texture = [object conformsToProtocol:@protocol(MTLTexture)] ? object : nil;
-        if (texture.buffer) {
+        if (texture.parentTexture || texture.buffer) {
             unmake_resident(texture);
-        } else if (!from_heap && !(texture && texture.parentTexture) && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        } else if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
             int is_wrap = 0;
             if ([object conformsToProtocol:@protocol(MTLTexture)]) {

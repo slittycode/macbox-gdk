@@ -118,3 +118,18 @@ if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 1 passed; 0 failed;
     echo "The GPU-validation binding test must run without skips." >&2
     exit 1
 fi
+
+# An indirectly bound texture view can still return the right bytes by chance.
+# Shader Validation checks that the GPU was actually told about the view.
+view_test=metal::tests::indirectly_bound_mip_view_reads_the_selected_level
+if ! MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_DEFAULT_STATE=all MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+    MACBOX_METAL_PER_CB_RESIDENCY=0 MACBOX_METAL_RESIDENCY_DETACH=0 \
+    tools/macos/test-wine.sh -p gdk-gpu --lib "$view_test" -- --exact --nocapture >"$log" 2>&1; then
+    cat "$log"
+    exit 1
+fi
+cat "$log"
+if grep -q -e 'SKIPPED' -e 'Invalid Metal usage' "$log" || ! grep -q '^test result: ok\. 1 passed;' "$log"; then
+    echo "The indirect mip-view test must pass under Metal Shader Validation." >&2
+    exit 1
+fi

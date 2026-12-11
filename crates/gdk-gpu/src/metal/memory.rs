@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, Once, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -65,14 +65,24 @@ pub(crate) struct Wrap {
     pub(crate) owned: bool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
-    /// True while this wrap's buffer has not yet been added to Metal's residency
-    /// set (`MACBOX_METAL_LAZY_RESIDENCY=1`).
-    pub(crate) lazy: AtomicBool,
+    /// Serializes first-use residency and page-table registration for lazy wraps.
+    promotion: Option<Once>,
     /// Frame when this wrap or span was last returned to GPU work (for cold span eviction).
     pub(crate) last_used: AtomicU64,
 }
 
 impl Wrap {
+    fn promote_if_lazy(&self, register: impl FnOnce()) {
+        if let Some(promotion) = &self.promotion {
+            promotion.call_once(register);
+        }
+    }
+
+    #[inline]
+    fn is_lazy(&self) -> bool {
+        self.promotion.as_ref().is_some_and(|p| !p.is_completed())
+    }
+
     #[inline]
     fn new_page_id(id: Option<u32>) -> AtomicU32 {
         AtomicU32::new(id.unwrap_or(NO_PAGE_ID))
@@ -563,17 +573,16 @@ fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
     if !w.touched.load(Ordering::Relaxed) {
         w.touched.store(true, Ordering::Release);
     }
-    if w.lazy.load(Ordering::Acquire) {
+    w.promote_if_lazy(|| {
         if let Some(m) = super::metal() {
             m.set_resident(w.handle, true);
         }
-        if w.lazy.swap(false, Ordering::AcqRel)
-            && w.page_id().is_none()
+        if w.page_id().is_none()
             && let Some(id) = super::pages::added(start as u64, w.len as u64, w.gpu)
         {
             w.set_page_id(Some(id));
         }
-    }
+    });
     touch_used(w);
     Place {
         handle: w.handle,
@@ -892,7 +901,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -921,7 +930,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -1587,7 +1596,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             None,
@@ -1616,7 +1625,7 @@ fn span(map: &BTreeMap<usize, Box<Wrap>>, va: usize, len: usize) -> Option<Place
                 wrap_id: next_wrap_id(),
                 owned: true,
                 touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(now),
             },
             Some((m, made.handle)),
@@ -1707,7 +1716,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                     wrap_id: next_wrap_id(),
                     owned: false,
                     touched: AtomicBool::new(false),
-                    lazy: AtomicBool::new(false),
+                    promotion: None,
                     last_used: AtomicU64::new(crate::frame::current()),
                 },
             );
@@ -1751,7 +1760,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 wrap_id: next_wrap_id(),
                 owned: false,
                 touched: AtomicBool::new(false),
-                lazy: AtomicBool::new(false),
+                promotion: None,
                 last_used: AtomicU64::new(crate::frame::current()),
             },
         );
@@ -1912,7 +1921,7 @@ fn cold_unresident_pass(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut cands = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.len < COLD_MIN_LEN || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.len < COLD_MIN_LEN || w.is_lazy() {
                 continue;
             }
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < u64::from(COLD_FRAMES) {
@@ -1971,7 +1980,7 @@ fn cold_unresident_pass(frame: u64) {
                 && !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
                 && map.get(&start).is_some_and(|w| {
                     w.handle == h
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
                 });
             if still_cold && out.insert(h, len).is_none() {
@@ -2058,7 +2067,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.touched.load(Ordering::Acquire) || w.lazy.load(Ordering::Acquire) {
+            if !w.owned || w.touched.load(Ordering::Acquire) || w.is_lazy() {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
@@ -2138,7 +2147,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                         && w.len == orig_len
                         && w.owned
                         && !w.touched.load(Ordering::Acquire)
-                        && !w.lazy.load(Ordering::Acquire)
+                        && !w.is_lazy()
                         && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= MIN_AGE =>
                 {
                     (w.handle, w.page_id())
@@ -2265,7 +2274,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                             wrap_id: next_wrap_id(),
                             owned: true,
                             touched: AtomicBool::new(false),
-                            lazy: AtomicBool::new(lazy),
+                            promotion: lazy.then(Once::new),
                             last_used: AtomicU64::new(crate::frame::current()),
                         },
                     );
@@ -2330,7 +2339,7 @@ fn wrap_one_opts(at: usize, len: usize, lazy: bool) {
                         wrap_id: next_wrap_id(),
                         owned: true,
                         touched: AtomicBool::new(false),
-                        lazy: AtomicBool::new(lazy),
+                        promotion: lazy.then(Once::new),
                         last_used: AtomicU64::new(crate::frame::current()),
                     },
                 );
@@ -3397,12 +3406,43 @@ mod tests {
                     wrap_id: at as u64,
                     owned: true,
                     touched: AtomicBool::new(false),
-                    lazy: AtomicBool::new(false),
+                    promotion: None,
                     last_used: AtomicU64::new(0),
                 },
             );
         }
         table
+    }
+
+    #[test]
+    fn concurrent_first_use_waits_for_lazy_wrap_registration() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let start = 0x10000;
+        let mut table = map(&[(start, 0x10000, 0x9000_0000)]);
+        let wrap = table.map.get_mut(&start).unwrap();
+        wrap.promotion = Some(Once::new());
+        wrap.set_page_id(None);
+        let wrap = &**wrap;
+        let (entered, registering) = mpsc::sync_channel(0);
+        let (ready, reading) = mpsc::sync_channel(0);
+        let (returned, observed) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                wrap.promote_if_lazy(|| {
+                    entered.send(()).unwrap();
+                    reading.recv().unwrap();
+                    // Keep registration in flight while the second lookup runs.
+                    let _ = observed.recv_timeout(Duration::from_millis(200));
+                    wrap.set_page_id(Some(7));
+                });
+            });
+            registering.recv().unwrap();
+            ready.send(()).unwrap();
+            let place = place_in(start, wrap, start);
+            let _ = returned.send(());
+            assert_eq!(place.id, Some(7));
+        });
     }
 
     #[test]
