@@ -22,9 +22,6 @@ permissions:
   issues: write
   pull-requests: write
 
-concurrency:
-  group: report-policy-${{ github.event.issue.number || github.event.pull_request.number }}
-
 jobs:
   lint:
     # A review with no text (a bare approval) has nothing to check.
@@ -75,11 +72,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
-          LABELS: ${{ toJSON(github.event.issue.labels || github.event.pull_request.labels) }}
           WHERE: ${{ github.event.comment.html_url || github.event.review.html_url || 'the description' }}
         run: |
-          # One explanation per thread: later hits only keep the label.
-          if printf '%s' "$LABELS" | grep -q '"name": *"policy-review"'; then exit 0; fi
+          # One explanation per thread: later hits only keep the label. Read the
+          # labels now, not from the event: another run may have just added it.
+          # (No concurrency group: it would cancel a queued check of other text.)
+          if gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --jq '.[].name' | grep -qx policy-review; then exit 0; fi
           gh label create policy-review --repo "$GITHUB_REPOSITORY" --color B60205 \
             --description "Text may break the asset policy" 2>/dev/null || true
           gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" -f "labels[]=policy-review" > /dev/null
