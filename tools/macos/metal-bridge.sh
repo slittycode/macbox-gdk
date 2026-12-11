@@ -86,8 +86,10 @@ static u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
 static u64 done_contiguous;
-// 1024-bit window of completed serials above `done_contiguous`.
-static u64 done_bits[16];
+// Start with a 1024-bit window; grow it if queues finish farther out of order.
+static u64 done_bits_inline[16];
+static u64 *done_bits = done_bits_inline;
+static size_t done_words = 16;
 // Every resource is untracked, so Metal orders nothing by itself: `fence`
 // orders compute/blit/present transitions, while `rfence` tracks render-pass
 // fragment completion so consecutive barrier-free render passes can overlap
@@ -578,21 +580,53 @@ static void mark_serial_done(u64 serial)
     os_unfair_lock_lock(&done_lock);
     if (serial > done_contiguous) {
         u64 diff = serial - done_contiguous - 1;
-        if (diff < 1024) {
+        if (diff >= 1024 && gpu_dead()) {
+            // Teardown deliberately unblocks all outstanding work.
+            done_contiguous = serial;
+            memset(done_bits, 0, done_words * sizeof(*done_bits));
+        } else {
+            if (diff / 64 >= done_words) {
+                u64 need = diff / 64 + 1;
+                size_t words = done_words;
+                while (words < need && words <= SIZE_MAX / 2 / sizeof(*done_bits)) words *= 2;
+                if (words < need || words > SIZE_MAX / sizeof(*done_bits)) {
+                    fprintf(stderr, "macbox_metal: completion window is too large\n");
+                    goto publish_done;
+                }
+                u64 *grown = calloc(words, sizeof(*grown));
+                if (!grown) {
+                    fprintf(stderr, "macbox_metal: cannot grow completion window\n");
+                    goto publish_done;
+                }
+                memcpy(grown, done_bits, done_words * sizeof(*grown));
+                if (done_bits != done_bits_inline) free(done_bits);
+                done_bits = grown;
+                done_words = words;
+            }
             done_bits[diff >> 6] |= (1ull << (diff & 63));
+            int advanced = 0;
             while (done_bits[0] & 1ull) {
                 done_contiguous++;
-                for (int i = 0; i < 15; i++) {
+                advanced = 1;
+                for (size_t i = 0; i + 1 < done_words; i++) {
                     done_bits[i] = (done_bits[i] >> 1) | (done_bits[i + 1] << 63);
                 }
-                done_bits[15] >>= 1;
+                done_bits[done_words - 1] >>= 1;
             }
-        } else {
-            // More than 1024 CBs out-of-order: fall back to advancing directly.
-            done_contiguous = serial;
-            memset(done_bits, 0, sizeof(done_bits));
+            // Return to the small, fast window once the far completions drain.
+            if (advanced && done_words > 16) {
+                int far = 0;
+                for (size_t i = 16; i < done_words; i++) far |= done_bits[i] != 0;
+                if (!far) {
+                    memcpy(done_bits_inline, done_bits, sizeof(done_bits_inline));
+                    free(done_bits);
+                    done_bits = done_bits_inline;
+                    done_words = 16;
+                }
+            }
         }
     }
+publish_done:;
     u64 cur = done_contiguous;
     os_unfair_lock_unlock(&done_lock);
     if (!completion_word) return;
