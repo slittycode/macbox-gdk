@@ -4624,9 +4624,14 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
     dispatch_semaphore_signal(sem);
     if (!obj && is_transient_compiler_error(err)) {
         pthread_mutex_lock(&compiler_retry_lock);
-        for (int retry = 0; !obj && retry < 2 && is_transient_compiler_error(err); retry++) {
-            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s pipeline (%d/2)\n", kind_name, retry + 1);
-            usleep((useconds_t)(100000u << retry));
+        // A crashed MTLCompilerService takes a second or two to restart: cover
+        // that with capped exponential backoff (~2.5 s worst) instead of giving
+        // up after ~300 ms, which negative-cached the pipeline for the session.
+        for (int retry = 0; !obj && retry < 5 && is_transient_compiler_error(err); retry++) {
+            fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s pipeline (%d/5)\n", kind_name, retry + 1);
+            useconds_t wait = (useconds_t)(100000u << retry);
+            if (wait > 1000000u) wait = 1000000u;
+            usleep(wait);
             err = nil;
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
             obj = build(&err);
