@@ -44,15 +44,4 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
     exit 1
 fi
 cat "$log"
-if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 136 passed; 0 failed; 0 ignored;' "$log"; then
-    echo "The complete set of 136 Metal tests must run without skips." >&2
-    exit 1
-fi
-# The temporal tests pass on spatial too, and two frames are too few to reach
-# a GPU timeout, so check that the temporal scaler itself was made, that the
-# bridge didn't turn temporal off, and that the Neural Engine accepted this
-# process.
-if ! grep -q 'MetalFX temporal scaler created' "$log" || grep -q -e 'com.apple.appleneuralengine' -e 'MetalFX temporal upscaling is off' "$log"; then
-    echo "MetalFX temporal upscaling did not run cleanly: the temporal scaler was not made, the bridge turned temporal off, or the Neural Engine refused this process." >&2
-    exit 1
-fi
+sh tools/macos/check-metal-log.sh "$log"
