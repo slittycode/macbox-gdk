@@ -954,7 +954,7 @@ static NTSTATUS submit(void *p)
                             } else {
                                 u64 nk = w[bpeek] & 0xffff;
                                 if (nk == K_PASS || nk == K_UPLOAD || nk == K_DOWNLOAD
-                                    || nk == K_COPY_TEXTURE || nk == K_RESOLVE) {
+                                    || nk == K_COPY_TEXTURE) {
                                     // `END_COMPUTE` (or `K_PASS`'s own buffer barrier before hoisted
                                     // indirect clamping, which sees `compute_dirty` kept intact) will
                                     // immediately close and fence the compute encoder.
@@ -1646,9 +1646,24 @@ static NTSTATUS submit(void *p)
                     // non-target transitions) so consecutive same-target render passes
                     // stay in one Metal tile-memory encoder.
                     u64 peek = at + len;
+                    int peek_render_att_bar = 0;
                     while (peek < a->words) {
                         u64 ph = w[peek], pl = (ph >> 16) & 0xffff, pk = ph & 0xffff;
                         if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words) {
+                            if (!(ph & K_BARRIER_NO_RENDER)) {
+                                if (!(ph & K_BARRIER_SCOPE_BUF_ONLY)) {
+                                    peek_render_att_bar = 1;
+                                } else if (pl > 1) {
+                                    for (u64 pi = 1; pi < pl && !peek_render_att_bar; pi++) {
+                                        u64 bh = w[peek + pi];
+                                        if (!bh) continue;
+                                        for (int ci = 0; ci < 8; ci++) {
+                                            if (cur_pass_o[5 * ci] == bh) { peek_render_att_bar = 1; break; }
+                                        }
+                                        if (cur_pass_o[40] == bh || cur_pass_o[44] == bh) peek_render_att_bar = 1;
+                                    }
+                                }
+                            }
                             peek += pl;
                         } else {
                             break;
@@ -1667,8 +1682,11 @@ static NTSTATUS submit(void *p)
                                 if (nc[0] != cc[0] || (nc[0] && nc[1] != cc[1])) { same = 0; miss = 1; break; }
                                 if (nc[0]) {
                                     if ((nc[2] & 0xff) % 3 == 1) { same = 0; miss = 2; break; }
-                                    // Store (0) strictly dominates DontCare (1); reject only DontCare -> Store.
-                                    if (((nc[2] >> 8) & 0xff) % 2 == 0 && ((cc[2] >> 8) & 0xff) % 2 != 0) {
+                                    // Store (0) strictly dominates DontCare (1); reject DontCare -> Store,
+                                    // and disallow Store -> DontCare when a render barrier flushes tile attachments.
+                                    u64 nst = ((nc[2] >> 8) & 0xff) % 2;
+                                    u64 cst = ((cc[2] >> 8) & 0xff) % 2;
+                                    if ((nst == 0 && cst != 0) || (peek_render_att_bar && nst != cst)) {
                                         same = 0; miss = 3; break;
                                     }
                                 }
@@ -1679,8 +1697,12 @@ static NTSTATUS submit(void *p)
                                     same = 0; miss = 1;
                                 } else if (nd[0]) {
                                     if ((nd[2] & 0xff) % 3 == 1) { same = 0; miss = 2; }
-                                    else if (((nd[2] >> 8) & 0xff) % 2 == 0 && ((cd[2] >> 8) & 0xff) % 2 != 0) {
-                                        same = 0; miss = 3;
+                                    else {
+                                        u64 nst = ((nd[2] >> 8) & 0xff) % 2;
+                                        u64 cst = ((cd[2] >> 8) & 0xff) % 2;
+                                        if ((nst == 0 && cst != 0) || (peek_render_att_bar && nst != cst)) {
+                                            same = 0; miss = 3;
+                                        }
                                     }
                                 }
                             }
@@ -1690,8 +1712,12 @@ static NTSTATUS submit(void *p)
                                     same = 0; miss = 1;
                                 } else if (ns[0]) {
                                     if ((ns[2] & 0xff) % 3 == 1) { same = 0; miss = 2; }
-                                    else if (((ns[2] >> 8) & 0xff) % 2 == 0 && ((cs[2] >> 8) & 0xff) % 2 != 0) {
-                                        same = 0; miss = 3;
+                                    else {
+                                        u64 nst = ((ns[2] >> 8) & 0xff) % 2;
+                                        u64 cst = ((cs[2] >> 8) & 0xff) % 2;
+                                        if ((nst == 0 && cst != 0) || (peek_render_att_bar && nst != cst)) {
+                                            same = 0; miss = 3;
+                                        }
                                     }
                                 }
                             }
