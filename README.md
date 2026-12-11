@@ -228,7 +228,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
 | `MACBOX_METAL_VSYNC` | `0`, `1` | `1` | `0` sets `CAMetalLayer.displaySyncEnabled = NO` for uncapped presentation. |
 | `MACBOX_MAX_PENDING_PRESENTS` | `1`..`3` | `2` | Maximum queued asynchronous Metal present frames before backpressure waits. |
-| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Toggle top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay. |
+| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Starting state of the top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay; the key left of **1** (`` ` `` / `§`, or fn+F7) turns it on or off in game. |
 | `MACBOX_PRESENT_COMPOSITE` | `0`, `1` | `1` | Composite UI overlay plane during presentation. |
 
 ### Memory, Textures, Caches & Streaming

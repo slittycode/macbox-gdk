@@ -15,6 +15,7 @@ cat > "$tmp/probe.m" <<'EOF'
 static id archive_save_queue;
 enum { ARCHIVE_KINDS = 4 };
 static NSArray *read_archives_by_kind[ARCHIVE_KINDS];
+static _Atomic int fps_overlay_state = -1;
 EOF
 extract() {
     awk -v name="$1" '
@@ -72,9 +73,10 @@ for which in 1 2; do
     MTL_SHADER_VALIDATION=0 "$tmp/probe" "$which" 0
 done
 if [ "${1:-all}" = all ] || [ "${1:-all}" = overlay ]; then
-    env -u MACBOX_METAL_FPS_OVERLAY "$tmp/probe" 3 1
+    env -u MACBOX_METAL_FPS_OVERLAY -u MACBOX_FPS_HUD "$tmp/probe" 3 1
+    env -u MACBOX_METAL_FPS_OVERLAY MACBOX_FPS_HUD=0 "$tmp/probe" 3 0
     MACBOX_METAL_FPS_OVERLAY=0 "$tmp/probe" 3 0
-    MACBOX_METAL_FPS_OVERLAY=1 "$tmp/probe" 3 1
+    MACBOX_METAL_FPS_OVERLAY=1 MACBOX_FPS_HUD=0 "$tmp/probe" 3 1
     MACBOX_METAL_FPS_OVERLAY=off "$tmp/probe" 3 1
 fi
 if [ "${1:-all}" = all ] || [ "${1:-all}" = stretch ]; then

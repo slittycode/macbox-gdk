@@ -1903,6 +1903,8 @@ static uint32_t other_mouse_bit(NSEvent *event)
     }
 }
 
+static void fps_overlay_toggle(void);
+
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed) return;
@@ -1980,6 +1982,16 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskSwipe
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        // The key left of 1 (` on ANSI, § / ^ on ISO keyboards; key codes 50
+        // and 10) or fn+F7 toggles the FPS HUD; swallowed so the title never
+        // sees it. Neither keyboard gamepad layout uses these keys.
+        if (event.type == NSEventTypeKeyDown
+            && (event.keyCode == 50 || event.keyCode == 10 || event.keyCode == 98)
+            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                        | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
+            if (!event.isARepeat) fps_overlay_toggle();
+            return nil;
+        }
         if (!mouse_pad_enabled()) return event;
         NSWindow *gw = mouse_resolve_window_main();
         NSEventType type = event.type;
@@ -2274,15 +2286,28 @@ static NSString *const PRESENT_SOURCE = @
     "    return bg;\n"
     "}\n";
 
+// MACBOX_METAL_FPS_OVERLAY (or MACBOX_FPS_HUD, which the README lists
+// beside it) gives the starting state; ` (or fn+F7) flips it while running.
+static _Atomic int fps_overlay_state = -1;
+
 static int fps_overlay_enabled(void)
 {
-    static int on;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    int on = atomic_load_explicit(&fps_overlay_state, memory_order_relaxed);
+    if (on < 0) {
         const char *e = getenv("MACBOX_METAL_FPS_OVERLAY");
+        if (!e || !*e) e = getenv("MACBOX_FPS_HUD");
         on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    });
+        int unset = -1;
+        if (!atomic_compare_exchange_strong(&fps_overlay_state, &unset, on)) on = unset;
+    }
     return on;
+}
+
+static void fps_overlay_toggle(void)
+{
+    int on = !fps_overlay_enabled();
+    atomic_store(&fps_overlay_state, on);
+    fprintf(stderr, "macbox_metal: fps overlay %s\n", on ? "on" : "off");
 }
 
 static int present_stretch_enabled(void)
