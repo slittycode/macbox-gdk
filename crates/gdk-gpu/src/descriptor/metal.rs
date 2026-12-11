@@ -61,6 +61,9 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
+    // Prevent ARM64 from reordering the new `gpu`/`view` stores ahead of
+    // zeroing `metadata`, which would expose `(new_gpu, old_len)` to shaders.
+    std::sync::atomic::fence(Ordering::SeqCst);
     words[1].store(entry.view, Ordering::Relaxed);
     words[0].store(entry.gpu, Ordering::Relaxed);
     words[2].store(entry.metadata, Ordering::Release);
@@ -1511,7 +1514,7 @@ impl MetalHeap {
         self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = if wrap_id == 0 || *last_chunk_wrap == (chunk, wrap_id) {
             None
@@ -1577,7 +1580,7 @@ impl MetalHeap {
         let mut old_tex = None;
         let mut old_depth = None;
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Relaxed);
+        self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
@@ -1720,7 +1723,7 @@ impl MetalHeap {
         }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
@@ -2024,8 +2027,18 @@ pub(crate) fn forgotten() -> u64 {
 }
 
 /// Returns true if any live descriptor-heap slot currently references `wrap_id`.
-/// Caller must hold `crate::metal::memory::BUILDING.write()` so no concurrent
-/// `sync_ranges` / `mirror` can install a new reference while checking.
+/// A snapshot: callers that need it to hold (an eviction) take
+/// `crate::metal::memory::BUILDING.write()` so no concurrent `sync_ranges` /
+/// `mirror` installs a new reference meanwhile; the statistics line does not.
+///
+/// Reads only. It used to drop the wrap's entry from [`USES`] when no slot
+/// named the wrap at that instant. A chunk's `chunk_seen` row is never
+/// cleared, so the next slot made from the same wrap in a chunk that had
+/// seen it was not noted again (`chunk_has_wrap`), and when the wrap went
+/// [`forget_uses`] found nothing: the slot kept the dead wrap's GPU address
+/// and texture buffer, and shaders reading through it faulted the GPU
+/// (`kIOGPUCommandBufferCallbackErrorPageFault`) once the buffer had left
+/// the residency set. Only [`forget_uses`] removes an entry.
 pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
     let chunks: Vec<(usize, u32)> = {
         let guard = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
@@ -2045,13 +2058,10 @@ pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
         for slot in first..last {
-            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
+            if h.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
                 return true;
             }
         }
-    }
-    if let Some(map) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        map.remove(&wrap_id);
     }
     false
 }
@@ -2078,8 +2088,8 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
         let mut added = Vec::new();
         for slot in first..last {
-            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
-                h.slot_wraps[slot].store(0, Ordering::Relaxed);
+            if h.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
+                h.slot_wraps[slot].store(0, Ordering::Release);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 if let Some(tv) = h.take_typed_slot(slot as u32) {
                     dropped.push(tv);
@@ -4741,6 +4751,51 @@ mod tests {
         assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "woken, to be made again");
         assert!(h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&3));
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A slot made from a wrap, cleared, asked about (`has_live_uses`, as
+    /// the statistics line and the span eviction pass do while no slot names
+    /// the wrap) and made again from the same wrap in the same chunk is
+    /// still null once the wrap goes. The chunk has seen the wrap, so the
+    /// second making notes nothing: asking must not have dropped the note.
+    #[test]
+    fn a_slot_made_again_after_asking_for_live_uses_is_null_once_its_wrap_goes() {
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_slot_made_again_after_asking_for_live_uses_is_null_once_its_wrap_goes: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let mut meta = SlotMeta::default();
+        let e = buffer(at + 256, 4096, &mut meta);
+        assert_ne!(e.gpu, 0, "a buffer entry");
+        let (wrap_id, chunk) = (meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
+        assert_ne!(wrap_id, 0, "the wrap it came from");
+        // Made once, as `sync_ranges` does: the first slot of the wrap in its chunk is noted.
+        h.slot_wraps[3].store(wrap_id, Ordering::Release);
+        assert!(!h.chunk_has_wrap(chunk, wrap_id));
+        h.note_use_chunk(wrap_id, chunk);
+        assert!(has_live_uses(wrap_id));
+        // The title overwrites the slot with something else; meanwhile the wrap is asked about.
+        h.slot_wraps[3].store(0, Ordering::Release);
+        assert!(!has_live_uses(wrap_id));
+        // Made again from the same wrap: its chunk has seen the wrap, so nothing is noted.
+        // SAFETY: inside the entries.
+        unsafe { h.entries.add(3).write(e) };
+        h.keys[3].store(77, Ordering::Release);
+        h.slot_nulls[3].store(5, Ordering::Relaxed);
+        h.slot_wraps[3].store(wrap_id, Ordering::Release);
+        assert!(h.chunk_has_wrap(chunk, wrap_id), "the path that skips the note");
+        let before = forgotten();
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: inside the entries.
+        let after = unsafe { h.entries.add(3).read() };
+        assert_eq!((after.gpu, after.view, after.metadata), (0, 5, 0), "the slot is null, not the dead wrap's address");
+        assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY);
+        assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
