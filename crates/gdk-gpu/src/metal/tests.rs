@@ -367,6 +367,10 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    // The static sampler table follows the six root views. Its single
+    // entry can reuse the linear sampler in heap slot 3.
+    let static_table = ws.gpu + 3 * size_of::<Entry>() as u64;
+    arguments[112..120].copy_from_slice(&static_table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
