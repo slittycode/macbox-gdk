@@ -35,7 +35,7 @@ row() {
         }
         FNR == 1 { f++ }
         f == 1 && /^git_head=/ { head = substr($0, 10) }
-        f == 1 && /FPS \(native present\)/ { avg = val("avg"); mn = val("min") }
+        f == 1 && /FPS \(native present/ { avg = val("avg"); mn = val("min") }
         f == 1 && /\*\*Frame ms:\*\*/ { p95 = val("p95"); p99 = val("p99"); mx = val("max") }
         f == 1 && /\*\*Stalls >100ms:\*\*/ { stalls = val("total") }
         f == 1 && /\*\*Total CB wall:\*\*/ { cb = val("wall:[*][*]") }
