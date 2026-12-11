@@ -4249,6 +4249,9 @@ static struct {
     void (*ShaderDetection)(IRCompiler *, bool);
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
+// Apple's libmetalirconverter is not thread-safe across concurrent in-process
+// IRCompilerAllocCompileAndLink calls; serialize cold cache-miss conversions.
+static pthread_mutex_t msc_compile_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -4358,7 +4361,7 @@ static u64 dxil_hash(u64 dxil, u64 len)
     for (u64 i = 0; i < len && i < 4096; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h ^ (len * 1099511628211ull);
 }
-static u64 checked[256];
+static u64 checked[4096];
 static _Atomic int n_checked;
 static uint64_t ir_checked(u64 dxil, u64 len)
 {
@@ -4561,12 +4564,14 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        pthread_mutex_lock(&msc_compile_lock);
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
+                pthread_mutex_unlock(&msc_compile_lock);
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -4576,6 +4581,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
+                pthread_mutex_unlock(&msc_compile_lock);
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -4598,6 +4604,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
+            pthread_mutex_unlock(&msc_compile_lock);
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -4623,6 +4630,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        pthread_mutex_unlock(&msc_compile_lock);
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -4813,7 +4821,7 @@ static NTSTATUS make_pipeline(void *p)
         static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
         os_unfair_lock_lock(&lock);
         int n = atomic_load(&n_checked);
-        if (n < 256 && !ir_checked(a->dxil, a->len)) {
+        if (n < 4096 && !ir_checked(a->dxil, a->len)) {
             checked[n] = dxil_hash(a->dxil, a->len);
             atomic_store(&n_checked, n + 1);
         }

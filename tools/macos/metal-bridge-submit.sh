@@ -1188,7 +1188,16 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
-                    da.clearDepth = as_float(dp[3]);
+                    double cd = as_float(dp[3]);
+                    if (da.loadAction == MTLLoadActionClear
+                        && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
+                        && cd > 0.0 && cd < 1.0) {
+                        // Snap with a quarter-unit margin so midpoint clears (e.g. 0.5 -> 32768)
+                        // match shader D16 unorm quantization on Apple GPUs.
+                        cd = (floor(cd * 65535.0 + 0.5) + 0.25) / 65535.0;
+                        if (cd > 1.0) cd = 1.0;
+                    }
+                    da.clearDepth = cd;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -3340,7 +3349,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        NSUInteger req_sz = sa.size > heap_bytes ? sa.size : heap_bytes;
+        // Round MTLHeap.size up to a 16 KiB multiple to match Apple Silicon
+        // physical page granularity under Rosetta 2.
+        hd.size = (req_sz + 16383ull) & ~16383ull;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
@@ -3368,6 +3380,20 @@ static int format_supports_shader_atomic(MTLPixelFormat fmt)
     if (fmt == MTLPixelFormatR32Uint || fmt == MTLPixelFormatR32Sint) return 1;
     if (gpu_family >= 1009 && (fmt == MTLPixelFormatRG32Uint || fmt == MTLPixelFormatRG32Sint)) return 1;
     return 0;
+}
+
+static inline int is_depth_stencil_format(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static NTSTATUS make_texture(void *p)
@@ -3400,7 +3426,9 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        // Keep persistent depth/stencil textures on dedicated device allocations
+        // rather than MTLHeap pools to avoid Metal driver stability issues.
+        if (a->storage == MTLStorageModePrivate && !is_depth_stencil_format(d.pixelFormat)) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
