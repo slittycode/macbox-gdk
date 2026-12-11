@@ -33,6 +33,10 @@ printf '#!/bin/sh\nexec "%s" "$@"\n' "$WINE" > "$LINK"
 chmod +x "$LINK"
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix}"
 export WINEDEBUG="${WINEDEBUG:--all}"
+# The synthetic Metal tests run under Wine, so report the host OS rather than
+# Windows' version. macOS before 26 uses the frame-interpolation copy fallback.
+MACBOX_TEST_MACOS_MAJOR=$(sw_vers -productVersion | cut -d. -f1)
+export MACBOX_TEST_MACOS_MAJOR
 # A new prefix would wait on hidden Mono and Gecko install prompts, and the
 # tests need neither. Wine's crash dialog is turned off for the same reason.
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"

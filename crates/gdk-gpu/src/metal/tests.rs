@@ -2713,14 +2713,55 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
 
     // SAFETY: frame 3 download completed.
     let out_pan = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
-    let mut pan_err = 0.0f32;
-    for x in 0..16u32 {
-        let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
-        let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
-        pan_err += (got - gt).abs();
+    let older_macos = std::env::var("MACBOX_TEST_MACOS_MAJOR")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|major| major < 26);
+    // SAFETY: the last upload completed before its command buffer finished.
+    let current = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+    if older_macos {
+        // MTLFXFrameInterpolator is a macOS 26 API; older systems copy the
+        // current image instead. Do not compare that fallback to a midpoint.
+        assert_eq!(out_pan, current, "older macOS must copy the current frame");
+    } else {
+        let mut pan_err = 0.0f32;
+        for x in 0..16u32 {
+            let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
+            let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
+            pan_err += (got - gt).abs();
+        }
+        let pan_l1 = pan_err / 16.0;
+        assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
     }
-    let pan_l1 = pan_err / 16.0;
-    assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
+
+    // A missing previous texture forces the same copy fallback on every OS,
+    // so the fallback itself remains exercised on newer Macs as well.
+    let mut s = Stream::default();
+    s.metalfx_interpolate(&MetalfxInterpolate {
+        color: curr_t.handle,
+        prev_color: 0,
+        depth: depth_t.handle,
+        motion: motion_t.handle,
+        ui: 0,
+        output: out_t.handle,
+        motion_scale: [1.0, 1.0],
+        jitter: [0.0, 0.0],
+        delta_time: 1.0 / 30.0,
+        near_plane: 0.1,
+        far_plane: 10000.0,
+        fov_deg: 60.0,
+        aspect_ratio: OW as f32 / OH as f32,
+        reset_history: false,
+        depth_reversed: true,
+        ui_composited: false,
+    });
+    s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+    let serial = m.submit(&mut s).expect("forced fallback submit");
+    assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "forced fallback timed out");
+    // SAFETY: the forced-fallback download completed.
+    let fallback = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    assert_eq!(fallback, current, "frame interpolation fallback must copy the current frame");
+    assert_eq!(m.errors(), errors_before, "Metal error during fallback test");
 
     for h in [
         prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
