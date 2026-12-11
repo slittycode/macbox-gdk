@@ -45,3 +45,29 @@ if ! tools/macos/test-wine.sh -p gdk-gpu --lib metal:: -- --test-threads=1 --noc
 fi
 cat "$log"
 sh tools/macos/check-metal-log.sh "$log"
+# Indirectly bound typed-buffer views can still return the right bytes by
+# chance without residency; Shader Validation checks the GPU was told.
+if ! MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_DEFAULT_STATE=all MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+    MACBOX_METAL_PER_CB_RESIDENCY=0 MACBOX_METAL_RESIDENCY_DETACH=0 \
+    tools/macos/test-wine.sh -p gdk-gpu --lib metal::tests::indirectly_bound_buffer_view_reads_value -- --test-threads=1 --nocapture >"$log" 2>&1; then
+    cat "$log"
+    exit 1
+fi
+cat "$log"
+if grep -q -e 'SKIPPED' -e 'Invalid Metal usage' "$log" || ! grep -q '^test result: ok\. 1 passed;' "$log"; then
+    echo "The indirect buffer view test must pass under Metal Shader Validation." >&2
+    exit 1
+fi
+# GPU validation must see indirectly referenced resources under the default
+# residency mode. Run in a fresh process so the bridge reads the test env.
+if ! env -u MACBOX_METAL_RESIDENCY_DETACH -u MACBOX_METAL_PER_CB_RESIDENCY MTL_SHADER_VALIDATION=1 \
+    tools/macos/test-wine.sh -p gdk-gpu --lib metal::tests::the_binding_contract_runs_on_metal_through_the_converter \
+        -- --exact --nocapture >"$log" 2>&1; then
+    cat "$log"
+    exit 1
+fi
+cat "$log"
+if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then
+    echo "The GPU-validation binding test must run without skips." >&2
+    exit 1
+fi
