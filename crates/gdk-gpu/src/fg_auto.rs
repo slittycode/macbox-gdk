@@ -218,7 +218,7 @@ impl std::fmt::Display for Key {
 pub(crate) fn tier(format: u64) -> Option<u32> {
     match format {
         fmt::RG16_FLOAT | fmt::RG16_UNORM | fmt::RG16_SNORM => Some(2),
-        fmt::RG16_UINT | fmt::RG16_SINT | fmt::RG32_FLOAT | fmt::RGBA16_FLOAT => Some(1),
+        fmt::RG32_FLOAT | fmt::RGBA16_FLOAT => Some(1),
         _ => None,
     }
 }

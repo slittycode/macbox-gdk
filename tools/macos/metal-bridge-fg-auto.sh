@@ -253,7 +253,7 @@ static int fg_auto_lib(void)
         @"                         texture2d<float, access::write> det [[texture(3)]],\n"
         @"                         constant FgUiArgs &a [[buffer(0)]],\n"
         @"                         device atomic_uint *cnt [[buffer(1)]],\n"
-        @"                         device uint *lit [[buffer(2)]],\n"
+        @"                         device atomic_uint *lit [[buffer(2)]],\n"
         @"                         uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
         @"    bool ui = false, ui2 = false;\n"
@@ -271,7 +271,7 @@ static int fg_auto_lib(void)
         @"        ui = dm > a.eps;\n"
         @"        ui2 = da > a.eps;\n"
         @"        det.write(float4(ui ? 1.0f : 0.0f), gid);\n"
-        @"        if (a.bars != 0u && l > 0.012f) { lit[gid.y] = 1u; lit[1024u + gid.x] = 1u; }\n"
+        @"        if (a.bars != 0u && l > 0.012f) { atomic_store_explicit(&lit[gid.y], 1u, memory_order_relaxed); atomic_store_explicit(&lit[1024u + gid.x], 1u, memory_order_relaxed); }\n"
         @"    }\n"
         @"    uint n = simd_sum(ui ? 1u : 0u), n2 = simd_sum(ui2 ? 1u : 0u);\n"
         @"    if (simd_is_first()) {\n"
@@ -397,6 +397,7 @@ static int fg_auto_lib(void)
     make_resident(fg_mask_cnt);
     make_resident(fg_ui_lit);
     make_resident(fg_ui_barbuf);
+    commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
     return 1;
 }
 

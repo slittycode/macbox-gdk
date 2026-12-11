@@ -3412,6 +3412,12 @@ static int fg_snap_prepare(const struct fg_snap_req *r, NSMutableArray *retain, 
     if (!depth_ok || sw < 64 || sh < 64
         || (snap_active && (u64)dw * (u64)dh < (u64)fg_snap_w * (u64)fg_snap_h))
         return 0;
+    MTLPixelFormat sm_fmt = motion_tex.pixelFormat;
+    if (sm_fmt == MTLPixelFormatRG16Uint || sm_fmt == MTLPixelFormatRG16Sint
+        || sm_fmt == MTLPixelFormatRG32Uint || sm_fmt == MTLPixelFormatRG32Sint
+        || sm_fmt == MTLPixelFormatRGBA16Uint || sm_fmt == MTLPixelFormatRGBA16Sint
+        || sm_fmt == MTLPixelFormatR32Uint || sm_fmt == MTLPixelFormatR32Sint)
+        return 0;
     id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
     if (!spso) return 0;
     MTLPixelFormat mfmt = r->snap_mfmt != MTLPixelFormatInvalid ? r->snap_mfmt : motion_tex.pixelFormat;
@@ -4279,6 +4285,7 @@ static NTSTATUS present(void *p)
                                         &fg_motion_zm, &fg_zm_w, &fg_zm_h, &fg_zm_fmt, &fg_zm_usage,
                                         fg_motion_snap.width, fg_motion_snap.height, fg_motion_snap.pixelFormat,
                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg.motionTextureUsage, fg_retain);
+                                    if (zm_c) commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                     if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
                                 }
                                 // The UI mask, and motion with zero motion under it.
@@ -4322,6 +4329,7 @@ static NTSTATUS present(void *p)
                                     id<MTLTexture> comp_c = mfx_ensure_private_tex(
                                         &fg_comp_ring[0], &fg_comp_w[0], &fg_comp_h[0], &fg_comp_fmt[0], &fg_comp_usage[0],
                                         out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
+                                    if (comp_c) commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                     if (comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c))
                                         shown_c = comp_c;
                                 }
