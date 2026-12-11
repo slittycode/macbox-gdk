@@ -653,6 +653,15 @@ publish_done:;
     while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
 }
 
+// Snapshot the contiguous completion counter under the lock used by callbacks.
+static u64 completed_serial(void)
+{
+    os_unfair_lock_lock(&done_lock);
+    u64 done = done_contiguous;
+    os_unfair_lock_unlock(&done_lock);
+    return done;
+}
+
 // Opt-in GPU stream profiler (`MACBOX_METAL_STATS=1`: counts/frame;
 // `MACBOX_METAL_STATS=2`: counts/frame + Apple Silicon hardware GPU pass timestamps).
 static int metal_stats = -1;
