@@ -23,7 +23,7 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
   low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
   high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
-  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
+  quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, full render scale, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
@@ -275,6 +275,10 @@ apply_preset() {
             preset_val ENV_FG MACBOX_METALFX_FG "1"
             preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
             preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "64"
+            # Full internal render resolution: the title's own upscaler
+            # ratio, never the reduced MACBOX_RENDER_SCALE of the smaller
+            # presets (an explicit environment value or --render-scale wins).
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "1.0"
             ;;
         bench)
             CONSOLE="series-s"
