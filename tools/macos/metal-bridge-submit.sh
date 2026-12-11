@@ -3298,11 +3298,12 @@ static void prune_empty_tex_heaps(void)
 
 static int tight_heaps(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
+    static int cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("MACBOX_TIGHT_HEAPS");
         cached = (e && e[0] == '1') ? 1 : 0;
-    }
+    });
     return cached;
 }
 

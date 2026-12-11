@@ -531,11 +531,17 @@ static void mark_archive_dirty_on_queue(int kind)
     }
 }
 
+static int binary_archives_enabled(void)
+{
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ on = !getenv("MTL_SHADER_VALIDATION"); });
+    return on;
+}
+
 static int archive_write_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && archive_save_queue != nil;
+    return binary_archives_enabled() && archive_save_queue != nil;
 }
 
 static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
@@ -2164,21 +2170,23 @@ static NSString *const PRESENT_SOURCE = @
 
 static int fps_overlay_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("MACBOX_METAL_FPS_OVERLAY");
         on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    }
+    });
     return on;
 }
 
 static int present_stretch_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("MACBOX_METAL_STRETCH");
         on = (e && strcmp(e, "1") == 0) ? 1 : 0;
-    }
+    });
     return on;
 }
 
@@ -4837,9 +4845,7 @@ static void on_big_stack(void (^body)(void))
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
 static int use_binary_archive(void)
 {
-    static int on = -1;
-    if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && read_archives.count > 0;
+    return binary_archives_enabled() && read_archives.count > 0;
 }
 
 // The blit option that moves a combined depth-stencil texture's depth plane
