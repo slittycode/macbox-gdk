@@ -2289,6 +2289,7 @@ static NSString *const PRESENT_SOURCE = @
 // MACBOX_METAL_FPS_OVERLAY (or MACBOX_FPS_HUD, which the README lists
 // beside it) gives the starting state; ` (or fn+F7) flips it while running.
 static _Atomic int fps_overlay_state = -1;
+static _Atomic uint32_t fps_overlay_gen = 0;
 
 static int fps_overlay_enabled(void)
 {
@@ -2307,6 +2308,7 @@ static void fps_overlay_toggle(void)
 {
     int on = !fps_overlay_enabled();
     atomic_store(&fps_overlay_state, on);
+    if (on) atomic_fetch_add_explicit(&fps_overlay_gen, 1, memory_order_release);
     fprintf(stderr, "macbox_metal: fps overlay %s\n", on ? "on" : "off");
 }
 
@@ -2390,9 +2392,18 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     static u64 last_update = 0, last_sys_update = 0;
     static int have_cpu = 0;
     static u64 prev_active = 0, prev_total = 0;
+    static uint32_t last_overlay_gen = 0;
 
     u64 now = now_ns();
     if (presented_frames > 0) {
+        uint32_t cur_gen = atomic_load_explicit(&fps_overlay_gen, memory_order_acquire);
+        if (cur_gen != last_overlay_gen
+            || (count > 0 && now > ts[(head - 1) & 127] + 2000000000ull)) {
+            head = 0;
+            count = 0;
+            last_update = 0;
+            last_overlay_gen = cur_gen;
+        }
         ts[head] = now;
         fw[head] = (uint8_t)presented_frames;
         head = (head + 1) & 127;
@@ -2466,7 +2477,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 
     char row0[40], row1[32];
-    int fps_len = 8;
+    int fps_len = 6;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
