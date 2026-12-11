@@ -29,6 +29,8 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
 ```
 
+When MacBox exits, or `run.sh` gets Ctrl-C, SIGTERM or SIGHUP, the script stops its Wine prefix (`wineserver -k` of the same Wine and `WINEPREFIX`), so no `wineserver` or `winedevice.exe` is left behind. A prefix that another `run.sh` still uses stays up; other prefixes and Wine installs are not touched.
+
 To rebuild the native Metal bridge manually:
 
 ```bash

@@ -238,4 +238,45 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-exec "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@"
+# Wine keeps its server and the prefix's service processes (winedevice.exe)
+# running after the title has ended. Shut this prefix down when gdk-run
+# exits, also on Ctrl-C, SIGTERM or SIGHUP, unless another run of this
+# script still uses the prefix. Only this Wine's server for this prefix is
+# asked to stop, so other prefixes and Wine installs keep running.
+WINESERVER="$(dirname "$WINE")/wineserver"
+SESSIONS="$WINEPREFIX/.macbox-sessions"
+mkdir -p "$SESSIONS"
+: > "$SESSIONS/$$"
+end_prefix() {
+    trap - EXIT INT TERM HUP
+    rm -f "$SESSIONS/$$"
+    for session in "$SESSIONS"/*; do
+        [ -e "$session" ] || continue
+        # A run that is still going keeps the prefix up; a crashed one's
+        # file is stale.
+        kill -0 "${session##*/}" 2> /dev/null && return 0
+        rm -f "$session"
+    done
+    [ -x "$WINESERVER" ] || return 0
+    "$WINESERVER" -k 2> /dev/null || true
+    # Wait up to 10 s for the server to be gone.
+    "$WINESERVER" -w 2> /dev/null &
+    waiter=$!
+    tries=0
+    while kill -0 "$waiter" 2> /dev/null && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    kill "$waiter" 2> /dev/null || true
+}
+trap end_prefix EXIT
+trap 'end_prefix; exit 129' HUP
+trap 'end_prefix; exit 130' INT
+trap 'end_prefix; exit 143' TERM
+
+# In the background so a signal reaches the traps while gdk-run runs; the
+# terminal stays its input.
+"$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+status=0
+wait $! || status=$?
+exit "$status"
