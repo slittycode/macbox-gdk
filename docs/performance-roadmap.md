@@ -47,6 +47,7 @@ Measured on an Apple M4 Pro (24 GiB unified memory, `balanced` preset, warm shad
 ### Phase 2 — Attacking the `25.5 ms` GPU Compute Wall (Main FPS Push)
 - **2A. Run `--stats 3` per-pipeline GPU profiling:**
   - Use `tools/macos/profile-harness.sh --stats 3` to break open the `multi` compute bucket and rank the top 10 individual compute pipelines by GPU `ms/frame`, dispatch count, threadgroup size, and binary size.
+  - At `MACBOX_METAL_STATS>=2`, `gdk-gpu` logs `profile_id=<id> shader=<hash>` for every compute pipeline it builds through the bridge; the harness joins these to `gpu_hot/frame`, so the report's hot-pipeline table names the translated shader behind each id. Keep those hashes in local reports only (never in code, docs, or PRs).
 - **2B. Title-agnostic `gdk-shader` IR & lowering passes (`crates/gdk-shader/src/emit/`):**
   - Target the dominant patterns revealed by `--stats 3`:
     - **VGPR & spill reduction:** Tighter live-range / register pressure in `bitcode/opt.rs` and `lower.rs` (avoiding 2× register inflation in paired-wave / wave64 lowering).
