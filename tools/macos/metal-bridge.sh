@@ -2072,21 +2072,23 @@ static NSString *const PRESENT_SOURCE = @
 
 static int fps_overlay_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("MACBOX_METAL_FPS_OVERLAY");
         on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    }
+    });
     return on;
 }
 
 static int present_stretch_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *e = getenv("MACBOX_METAL_STRETCH");
         on = (e && strcmp(e, "1") == 0) ? 1 : 0;
-    }
+    });
     return on;
 }
 
