@@ -73,6 +73,8 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// GPU refresh of a shadowed typed-buffer SRV (`RGB32` widened 12->16B or unaligned copy).
+    ShadowSync = 33,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -607,6 +609,34 @@ impl Stream {
                 0,
             ],
         );
+    }
+
+    /// Refreshes a shadowed typed-buffer SRV (`dst_buf + dst_offset`) on the GPU
+    /// directly from wrapped title memory `src` (`[src_va, src_va + src_len)`).
+    /// When `widen_w` is `Some(w)`, widens `count` 12-byte `RGB32` elements to
+    /// 16-byte `RGBA32` with `.w = w`; otherwise copies `count` bytes 1:1.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_sync(
+        &mut self,
+        src: (Handle, u64),
+        src_va: u64,
+        src_len: u64,
+        dst_buf: Handle,
+        dst_offset: u64,
+        count: u64,
+        widen_w: Option<u32>,
+    ) {
+        if src.0 == 0 || dst_buf == 0 || count == 0 {
+            return;
+        }
+        let packed = match widen_w {
+            Some(w) => 1u64 | (u64::from(w) << 32),
+            None => 0u64,
+        };
+        self.push(Kind::ShadowSync, &[src.0, src.1, dst_buf, dst_offset, count, packed]);
+        if src_va != 0 && src_len != 0 {
+            self.fix_place(0, 1, src_va, src_len);
+        }
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours

@@ -465,6 +465,7 @@ fn pump(s: &mut State) -> u32 {
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
                 }
+                segment.ack_shadow_syncs();
                 any_commands = true;
             }
             o.segments.push(segment);
