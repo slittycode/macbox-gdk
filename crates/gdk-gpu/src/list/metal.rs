@@ -5090,6 +5090,46 @@ mod tests {
     /// at an offset (A brought up to date from its memory first), all of B
     /// into title buffer rows, a box of those rows into texture C at an
     /// offset, and all of C into another buffer; every texel checked.
+    /// A discarded list never executes its refresh; another list still needs it.
+    #[test]
+    fn discarded_recording_must_not_consume_shadow_refresh() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let errors_before = m.errors();
+        let (src, dst) = (alloc(), alloc());
+        assert_ne!(src, 0);
+        assert_ne!(dst, 0);
+        unsafe { std::slice::from_raw_parts_mut(src as *mut u8, 64) }.fill(0x5a);
+        crate::metal::memory::wrap(src as usize, 1 << 16);
+        let dst_wrap = m.wrap(dst as *const u8, 1 << 16).expect("destination wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(src, dst_wrap.handle);
+        let mut discarded = Recording::default();
+        discarded.sync_dirty_shadows();
+        assert_eq!(discarded.current.keep_shadows.len(), 1, "first recording emitted refresh");
+        drop(discarded);
+        let mut submitted = Recording::default();
+        submitted.sync_dirty_shadows();
+        let refreshes = submitted.current.keep_shadows.len();
+        submitted.close();
+        for segment in &submitted.done {
+            let serial = m.submit_words(segment.stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst as *const u8, 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(submitted);
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(src as usize, 0);
+        m.release(dst_wrap.handle);
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+        unsafe { VirtualFree(dst as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "submitted list must refresh the shadow");
+        assert_eq!(refreshes, 1, "discarded recording must not consume the next list's refresh");
+    }
+
     #[test]
     fn depth_views_name_their_level_and_slice_after_their_flags() {
         // A read-only (flags 1) 2D depth view of mip 0: level 0, not 1.

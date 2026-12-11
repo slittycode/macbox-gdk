@@ -3202,6 +3202,24 @@ pub(crate) fn take_dirty_shadow_typed() -> Vec<Arc<TypedView>> {
     out
 }
 
+#[cfg(test)]
+pub(crate) fn test_live_shadow(address: u64, dst_buf: Handle) -> Arc<TypedView> {
+    let tv = Arc::new(TypedView {
+        view_handle: 0, buf_handle: 0, resource_id: 0,
+        last_used: AtomicU64::new(0), _slab: None,
+        shadow: Some(ShadowSyncInfo {
+            id: NEXT_SHADOW_ID.fetch_add(1, Ordering::Relaxed),
+            address, src_bytes: 64, dst_buf, dst_offset: 0, count: 64,
+            widen_w: None, dirty: std::sync::atomic::AtomicBool::new(true),
+        }),
+    });
+    live_shadow_add(Arc::clone(&tv));
+    tv
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_live_shadow(tv: &TypedView) { live_shadow_sub(tv); }
+
 impl Drop for TypedView {
     fn drop(&mut self) {
         if self.view_handle != 0 {
