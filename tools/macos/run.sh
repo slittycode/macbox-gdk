@@ -128,7 +128,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     fi
     STUB="$BRIDGE/$WIN_SUB/macbox_metal.dll"
     UNIX_SO="$BRIDGE/$UNIX_SUB/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-barrier-batch.sh -nt "$UNIX_SO" ]; then
+    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-barrier-batch.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-fg-auto.sh -nt "$UNIX_SO" ]; then
         if [ "$BRIDGE_ARCH" = arm64 ]; then
             if [ -n "${MACBOX_METAL_CC:-}" ]; then
                 CC_WIN="$MACBOX_METAL_CC"
