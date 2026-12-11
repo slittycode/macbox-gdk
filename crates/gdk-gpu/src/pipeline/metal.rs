@@ -228,6 +228,10 @@ struct RectGsSource {
     vs_container: Vec<u8>,
     ps_container: Option<Vec<u8>>,
     targets: RenderTargets,
+    /// When the last lazy build was attempted (compile failures are retried
+    /// at most once a second, never negative-cached: they can be transient
+    /// compiler-service interruptions, unlike translation failures).
+    last_try: Option<std::time::Instant>,
 }
 
 impl MetalPipeline {
@@ -238,21 +242,51 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        *self.rect_gs.get_or_init(|| {
-            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-            let m = crate::metal::metal()?;
-            let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
-            let p = m
-                .render_pipeline(
-                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
-                    src.ps_container.as_deref(),
-                    &src.targets,
-                    &[],
-                )
-                .ok()?;
-            MADE[3].fetch_add(1, Ordering::Relaxed);
-            Some((p.handle, p.threads))
-        })
+        if let Some(cached) = self.rect_gs.get() {
+            return *cached;
+        }
+        // Lazily build the `rectangle_gs` variant. Successes and deterministic
+        // translation failures are cached in the OnceLock; a Metal compile
+        // failure is not — the compiler service can interrupt or refuse builds
+        // under pressure and recover moments later — so the source is kept and
+        // the next draw at least a second later retries.
+        let mut guard = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(src) = guard.as_mut() else {
+            let _ = self.rect_gs.set(None);
+            return None;
+        };
+        if src.last_try.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return None;
+        }
+        src.last_try = Some(std::time::Instant::now());
+        let gs = match gdk_shader::emit::rectangle_gs(&src.vs_dxil) {
+            Ok(gs) => gs,
+            Err(e) => {
+                // Translation is deterministic for a given vertex program:
+                // negative-cache it and drop the source.
+                tracing::warn!(error = %e, "metal: no lazy rectangle geometry shader");
+                *guard = None;
+                let _ = self.rect_gs.set(None);
+                return None;
+            }
+        };
+        let built = crate::metal::metal().and_then(|m| {
+            m.render_pipeline(
+                Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                src.ps_container.as_deref(),
+                &src.targets,
+                &[],
+            )
+            .ok()
+        });
+        let Some(p) = built else {
+            return None;
+        };
+        MADE[3].fetch_add(1, Ordering::Relaxed);
+        let done = Some((p.handle, p.threads));
+        let _ = self.rect_gs.set(done);
+        *guard = None;
+        self.rect_gs.get().copied().flatten()
     }
 }
 
@@ -756,6 +790,7 @@ impl MetalPipeline {
                 vs_container: containers[0].clone(),
                 ps_container: containers.get(1).cloned(),
                 targets,
+                last_try: None,
             }))
         } else {
             None
