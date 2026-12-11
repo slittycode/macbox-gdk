@@ -249,8 +249,10 @@ fn the_completion_word_moves_with_no_wait() {
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
 /// The pipeline archive across processes: an empty cache gets a shard; a
-/// fresh process on that cache finds the pipeline in it; a cache where the
-/// shard cannot be put in place reports that and still runs the pipeline.
+/// fresh process on that cache finds the pipeline in it; new pipelines of
+/// a later process go to new shards, which leave the earlier shard as it
+/// was, and the next process finds every pipeline; a cache where the shard
+/// cannot be put in place reports that and still runs the pipeline.
 /// Each phase is this test again in a child process, as the bridge reads its
 /// cache once per process.
 #[cfg(macbox_dxc_metal)]
@@ -287,6 +289,8 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     for (phase, cache) in [
         ("write", &good),
         ("read-only-hit", &good),
+        ("grow", &good),
+        ("read-only-hit-all", &good),
         ("read-only-miss", &cold),
         ("blocked", &blocked),
         ("replay", &replay),
@@ -344,6 +348,37 @@ fn archive_phase(phase: &str) {
             let after = m.archive_stats(true);
             assert_eq!(after.shards_written, 0, "{after:?}");
             assert!(after.hits > before.hits, "the pipeline was not found in the shard: {after:?}");
+            assert_eq!(after.misses, before.misses, "{after:?}");
+        }
+        "grow" => {
+            // Two saves in one process, the first with a pipeline of the
+            // loaded shard's kind: each writes its own new shard.
+            assert_eq!(before.shards_loaded, 1, "{before:?}");
+            let first = std::fs::read(&shard).unwrap();
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            let after = m.archive_stats(true);
+            assert!(after.hits > before.hits, "the loaded shard's pipeline was missed: {after:?}");
+            assert_eq!(after.shards_written, 1, "{after:?}");
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(true);
+            assert_eq!(after.shards_written, 2, "{after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            // Nothing new: no shard.
+            assert_eq!(m.archive_stats(true).shards_written, 2);
+            assert_eq!(std::fs::read(&shard).unwrap(), first, "the loaded shard was rewritten");
+            for name in ["pipelines-01.metallib", "pipelines-m-00.metallib"] {
+                let path = folder.join(name);
+                assert!(std::fs::metadata(&path).is_ok_and(|md| md.is_file() && md.len() > 0), "no shard at {path:?}");
+            }
+        }
+        "read-only-hit-all" => {
+            assert_eq!(before.shards_loaded, 3, "{before:?}");
+            draw();
+            draw_triangle("archive phase", false, None, format::mtl::RGB10A2_UNORM);
+            draw_triangle("archive phase", true, None, format::mtl::RGBA8_UNORM);
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 3, "a pipeline was not found in the shards: {after:?}");
             assert_eq!(after.misses, before.misses, "{after:?}");
         }
         "read-only-miss" => {

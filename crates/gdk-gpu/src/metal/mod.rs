@@ -896,6 +896,7 @@ impl Metal {
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            let archive = self.archive_stats(false);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -922,6 +923,9 @@ impl Metal {
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
+                archive_hits = archive.hits,
+                archive_misses = archive.misses,
+                archive_shards = format_args!("{}+{}", archive.shards_loaded, archive.shards_written),
                 dropped = ?crate::list::metal::dropped(),
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
