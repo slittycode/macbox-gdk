@@ -1075,8 +1075,11 @@ static NTSTATUS submit(void *p)
                             if (compute_dirty & 5) scope |= MTLBarrierScopeBuffers;
                             if (compute_dirty & 6) scope |= MTLBarrierScopeTextures;
                             if (scope == 0) {
+                                if ((header & K_BARRIER_TYPED_TEX) && buf_wrote_since_tex_bar) {
+                                    typed_read_inval_pending = 1;
+                                }
                                 st_bc_skip++;
-                            } else if (n_res && !(compute_dirty & 4)) {
+                            } else if (n_res && !(compute_dirty & 4) && !(header & K_BARRIER_TYPED_TEX)) {
                                 // Preserve per-resource narrowing even while `typed_read_inval_pending`
                                 // is armed; `FLUSH_TYPED_READ_INVAL` still fires before typed readers.
                                 struct metal_barrier_batch batch = {0};
@@ -1218,6 +1221,7 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
+                        compute_dirty |= 1;
                         buf_wrote_since_tex_bar = 1;
                         RESET_COMPUTE_CACHE();
                         compute_wrote_since_enc = 1;
@@ -1264,6 +1268,7 @@ static NTSTATUS submit(void *p)
                             fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
                             compute_dirty &= ~1;
                         }
+                        compute_dirty |= 1;
                         buf_wrote_since_tex_bar = 1;
                         RESET_COMPUTE_CACHE();
                         compute_wrote_since_enc = 1;

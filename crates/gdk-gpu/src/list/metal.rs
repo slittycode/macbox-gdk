@@ -3977,7 +3977,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
             }
             let any_typed_buf = !global_barrier
-                && all_buffers
                 && touched.iter().any(|&res| {
                     crate::resource::buffer_bytes(res)
                         .is_some_and(|(p, n)| crate::descriptor::metal::has_live_typed_range(p as u64, n as u64))
@@ -3988,9 +3987,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT;
             } else if !global_barrier && all_buffers {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
-                if any_typed_buf {
-                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
-                }
+            }
+            if any_typed_buf {
+                flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
             }
             if !global_barrier && !needs_compute_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_COMPUTE_BIT;
@@ -4398,7 +4397,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             }
             let any_typed_buf = !global_barrier
-                && all_buffers
                 && touched.iter().any(|&res| {
                     crate::resource::buffer_bytes(res)
                         .is_some_and(|(p, n)| crate::descriptor::metal::has_live_typed_range(p as u64, n as u64))
@@ -4409,9 +4407,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT;
             } else if !global_barrier && all_buffers {
                 flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
-                if any_typed_buf {
-                    flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
-                }
+            }
+            if any_typed_buf {
+                flags |= crate::metal::Stream::BARRIER_TYPED_TEX_BIT;
             }
             if !global_barrier && !needs_compute_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_COMPUTE_BIT;
