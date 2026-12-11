@@ -28,6 +28,9 @@ mod mac;
 // macOS port: DualSense pads read through HID when XInput has none.
 #[path = "gameinput_hid.rs"]
 mod hid;
+// Layered keymaps for the stand-in pad (`MACBOX_KEYMAP=<file>`).
+#[path = "gameinput_keymap.rs"]
+mod keymap;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -135,13 +138,13 @@ const PC_BUTTONS: [(u8, u32); 20] = [
     (0x27, RIGHT),
 ];
 
+/// `MACBOX_KEYMAP`, read once: unset or `legacy`, `pc`, or a layered keymap
+/// file (`gameinput_keymap.rs`).
+static KEYMAP: LazyLock<keymap::Choice> = LazyLock::new(keymap::Choice::from_env);
+
+/// The flat tables: the `pc` one also for scripted keys under a layered keymap.
 fn pc_keymap_enabled() -> bool {
-    static PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PC.get_or_init(|| {
-        std::env::var("MACBOX_KEYMAP")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"))
-    })
+    !matches!(*KEYMAP, keymap::Choice::Legacy)
 }
 
 fn steer_ramp_enabled() -> bool {
@@ -199,6 +202,39 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// The host mouse since the last poll: right-stick look and buttons
+/// (`keymap::MOUSE_*` bits, the wheel as one-poll notches).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    look_x: f32,
+    look_y: f32,
+    buttons: u32,
+}
+
+/// The mouse on the flat tables: LMB = RT, RMB = LT, MMB = RS, the wheel
+/// LB (up) and RB (down).
+fn flat_mouse_pad(mouse: MouseState) -> PadState {
+    let on = |bit: u32| mouse.buttons & bit != 0;
+    let mut buttons = 0;
+    for (bit, button) in [
+        (keymap::MOUSE_MIDDLE, RIGHT_STICK),
+        (keymap::WHEEL_UP, LEFT_SHOULDER),
+        (keymap::WHEEL_DOWN, RIGHT_SHOULDER),
+    ] {
+        if on(bit) {
+            buttons |= button;
+        }
+    }
+    PadState {
+        buttons,
+        right_trigger: f32::from(u8::from(on(keymap::MOUSE_LEFT))),
+        left_trigger: f32::from(u8::from(on(keymap::MOUSE_RIGHT))),
+        right_x: mouse.look_x,
+        right_y: mouse.look_y,
+        ..Default::default()
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -210,9 +246,9 @@ trait Source: Send {
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
-    /// Virtual-gamepad input from the host mouse (right stick look + triggers).
-    fn mouse_pad(&mut self) -> PadState {
-        PadState::default()
+    /// The host mouse (right-stick look and buttons).
+    fn mouse(&mut self) -> MouseState {
+        MouseState::default()
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
@@ -262,12 +298,23 @@ fn mouse_velocity_stick(vx: f64, vy: f64, sens_mul: f64, deadzone: f64) -> (f32,
 /// Maps vertical scroll wheel deltas to `LEFT_SHOULDER` (up) / `RIGHT_SHOULDER`
 /// (down), inserting a released poll between repeated presses so each scroll
 /// notch registers cleanly.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
+    scroll_pulse_to(scroll_y, pending, last, (LEFT_SHOULDER, RIGHT_SHOULDER))
+}
+
+/// [`scroll_pulse`] onto any two bits (`up`, `down`).
+#[cfg(any(windows, test))]
+fn scroll_pulse_to(
+    scroll_y: f64,
+    pending: &mut u32,
+    last: &mut u32,
+    (up, down): (u32, u32),
+) -> u32 {
     if scroll_y > 0.0 {
-        *pending |= LEFT_SHOULDER;
+        *pending |= up;
     } else if scroll_y < 0.0 {
-        *pending |= RIGHT_SHOULDER;
+        *pending |= down;
     }
     let out = *pending & !*last;
     *pending &= !out;
@@ -543,6 +590,8 @@ struct State {
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp.
     steer_x: f32,
     last_steer_us: u64,
+    /// The layered keymap (`MACBOX_KEYMAP=<file>`), `None` on the flat tables.
+    keymap: Option<keymap::Mapper>,
 }
 
 pub struct Hub {
@@ -590,6 +639,7 @@ impl Hub {
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
+                keymap: None,
             }),
             returned: Condvar::new(),
         }));
@@ -606,7 +656,14 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, mac::one_pad_from_env());
-        hub.state().mac = mac::Mac::from_env();
+        {
+            let mut state = hub.state();
+            state.mac = mac::Mac::from_env();
+            // The layered keymap starts on its start layer with each title.
+            if let keymap::Choice::Layers(map) = &*KEYMAP {
+                state.keymap = Some(keymap::Mapper::new(map.clone()));
+            }
+        }
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -627,7 +684,7 @@ impl Hub {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
-            let mouse = source.mouse_pad();
+            let mouse = source.mouse();
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
@@ -682,7 +739,7 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: PadState,
+        mouse: MouseState,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
@@ -713,20 +770,7 @@ impl State {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let mut kb = fallback(&keys);
-            if pc_keymap_enabled() && steer_ramp_enabled() {
-                let dt_s = if self.last_steer_us != 0 {
-                    (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
-                } else {
-                    0.008
-                };
-                self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
-                kb.left_x = self.steer_x;
-            } else {
-                self.steer_x = kb.left_x;
-            }
-            self.last_steer_us = now;
-            let base = merge_pad(kb, mouse);
+            let base = self.stand_in(&keys, mouse, now);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
@@ -745,6 +789,37 @@ impl State {
         events
     }
 
+    /// The keyboard's stand-in pad from `keys` and the `mouse`: the flat
+    /// table, or the layered keymap's active layer, with the keys' left-stick
+    /// X eased in (`ramp_steer`) on the `pc` table and on layers that ask.
+    fn stand_in(&mut self, keys: &[KeyState], mouse: MouseState, now: u64) -> PadState {
+        let (mut kb, mouse, ramp) = match &mut self.keymap {
+            Some(mapper) => {
+                let vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+                let out = mapper.step(&vks, mouse.buttons, now);
+                let mut look = PadState::default();
+                if out.mouse_look {
+                    (look.right_x, look.right_y) = (mouse.look_x, mouse.look_y);
+                }
+                (out.pad, look, out.steer_ramp)
+            }
+            None => (fallback(keys), flat_mouse_pad(mouse), pc_keymap_enabled()),
+        };
+        if ramp && steer_ramp_enabled() {
+            let dt_s = if self.last_steer_us != 0 {
+                (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+            } else {
+                0.008
+            };
+            self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
+            kb.left_x = self.steer_x;
+        } else {
+            self.steer_x = kb.left_x;
+        }
+        self.last_steer_us = now;
+        merge_pad(kb, mouse)
+    }
+
     /// macOS port: [`State::poll`] with `MACBOX_ONE_PAD` (gameinput_mac.rs):
     /// the host slots stay empty and the keyboard's stand-in, always there,
     /// takes the keys, scripted keys and every host pad.
@@ -754,7 +829,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: PadState,
+        mouse: MouseState,
         scripted: &[KeyState],
         now: u64,
         mut events: Vec<Event>,
@@ -763,7 +838,7 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = merge_pad(fallback(&keys), mouse);
+        let base = self.stand_in(&keys, mouse, now);
         #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
@@ -1508,8 +1583,12 @@ mod host {
                     tracing::info!(
                         sens = Self::sensitivity(),
                         deadzone = Self::deadzone(),
-                        keymap = if pc_keymap_enabled() { "pc" } else { "legacy" },
-                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): click game window to capture cursor, LMB=RT, RMB=LT, MMB=R3, Scroll=LB/RB, F8 or Option+Esc releases"
+                        keymap = match &*KEYMAP {
+                            keymap::Choice::Legacy => "legacy",
+                            keymap::Choice::Pc => "pc",
+                            keymap::Choice::Layers(_) => "layers",
+                        },
+                        "mouse-to-gamepad look enabled (MACBOX_MOUSE_PAD=1): click game window to capture cursor, LMB=RT, RMB=LT, MMB=R3, Scroll=LB/RB (a layered keymap binds the buttons itself), F8 or Option+Esc releases"
                     );
                 }
                 on
@@ -1573,31 +1652,30 @@ mod host {
             self.last_poll = None;
         }
 
-        fn poll(&mut self) -> PadState {
+        fn poll(&mut self) -> MouseState {
             if !Self::enabled() {
-                return PadState::default();
+                return MouseState::default();
             }
             // Prefer native macOS AppKit relative mouse deltas + click-to-capture
-            // + scroll wheel via the Metal bridge when active.
-            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse() {
+            // + scroll wheel via the Metal bridge when active. The bridge's
+            // FPS HUD shows the keymap's active layer.
+            if let Some((dx, dy, scroll_y, buttons, captured)) =
+                gdk_gpu::metal_poll_mouse(super::keymap::hud_tag())
+            {
                 if !captured {
                     self.wheel = 0;
                     self.last_wheel = 0;
                     self.reset_velocity();
-                    return PadState::default();
+                    return MouseState::default();
                 }
-                let (right_x, right_y) = self.step_velocity(dx, dy);
-                let mut btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
-                if buttons & 4 != 0 {
-                    btns |= RIGHT_STICK; // MMB -> R3 (look behind / zoom)
-                }
-                return PadState {
-                    buttons: btns,
-                    right_trigger: f32::from(u8::from(buttons & 1 != 0)), // LMB -> RT
-                    left_trigger: f32::from(u8::from(buttons & 2 != 0)),  // RMB -> LT
-                    right_x,
-                    right_y,
-                    ..Default::default()
+                let (look_x, look_y) = self.step_velocity(dx, dy);
+                let wheel = (super::keymap::WHEEL_UP, super::keymap::WHEEL_DOWN);
+                let notch = scroll_pulse_to(scroll_y, &mut self.wheel, &mut self.last_wheel, wheel);
+                // L, R, M, X1, X2 as the bridge reports them.
+                return MouseState {
+                    look_x,
+                    look_y,
+                    buttons: notch | (buttons & 0x1F),
                 };
             }
             let Some(hwnd) = focused_window() else {
@@ -1605,7 +1683,7 @@ mod host {
                 self.toggle_held = false;
                 self.last_pos = None;
                 self.reset_velocity();
-                return PadState::default();
+                return MouseState::default();
             };
             let mut rect = RECT::default();
             let mut tl = POINT { x: 0, y: 0 };
@@ -1625,7 +1703,7 @@ mod host {
             };
             if !ok || br.x <= tl.x || br.y <= tl.y {
                 self.last_pos = None;
-                return PadState::default();
+                return MouseState::default();
             }
             let in_client = pt.x >= tl.x && pt.x < br.x && pt.y >= tl.y && pt.y < br.y;
             let cx = tl.x + (br.x - tl.x) / 2;
@@ -1671,18 +1749,22 @@ mod host {
             } else {
                 self.last_pos = None;
                 self.reset_velocity();
-                return PadState::default();
+                return MouseState::default();
             };
 
-            let (right_x, right_y) = self.step_velocity(f64::from(dx), f64::from(dy));
-            let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
-            let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
-            PadState {
-                left_trigger,
-                right_trigger,
-                right_x,
-                right_y,
-                ..Default::default()
+            let (look_x, look_y) = self.step_velocity(f64::from(dx), f64::from(dy));
+            // The middle button toggles the capture here, so it is no input.
+            let mut buttons = 0;
+            if key_down(0x01) {
+                buttons |= super::keymap::MOUSE_LEFT; // VK_LBUTTON
+            }
+            if key_down(0x02) {
+                buttons |= super::keymap::MOUSE_RIGHT; // VK_RBUTTON
+            }
+            MouseState {
+                look_x,
+                look_y,
+                buttons,
             }
         }
     }
@@ -1696,7 +1778,7 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
-        /// Virtual-gamepad right stick and triggers from host mouse.
+        /// Mouse look and buttons from the host mouse.
         mouse: MousePad,
         /// Monotonic packet counters and previous states for native macOS
         /// `GameController.framework` controllers.
@@ -1822,7 +1904,7 @@ mod host {
             }
         }
 
-        fn mouse_pad(&mut self) -> PadState {
+        fn mouse(&mut self) -> MouseState {
             self.mouse.poll()
         }
 
@@ -1935,6 +2017,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
+        mouse: MouseState,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1949,6 +2032,9 @@ mod tests {
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
+        }
+        fn mouse(&mut self) -> MouseState {
+            self.0.lock().unwrap().mouse
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
@@ -2652,5 +2738,96 @@ mod tests {
         assert_eq!(s2, 1.0, "reaches full lock");
         let s3 = ramp_steer(1.0, 0.0, 0.03);
         assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
+    }
+
+    #[test]
+    fn a_layered_keymap_drives_the_stand_in_and_switches_layers_on_release() {
+        let (hub, host) = fake();
+        let map = keymap::Keymap::parse(
+            "[common]\nF = { to = \"Y\", layer = \"toggle\" }\n\
+             [layers.first.bind]\nW = \"LY+\"\nLMB = \"RT\"\n\
+             [layers.second]\nmouse_look = false\n\
+             [layers.second.bind]\nW = \"RT\"\nS = \"LT\"\nSpace = \"RB\"",
+        );
+        hub.state().keymap = Some(keymap::Mapper::new(map.unwrap()));
+        let read = || {
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let pad = pad(r);
+            release(r);
+            pad
+        };
+        let set = |keys: &[u8], buttons: u32| {
+            let mut h = host.lock().unwrap();
+            h.keys = keys.iter().map(|&vk| key(vk)).collect();
+            h.mouse = MouseState {
+                look_x: 0.5,
+                buttons,
+                ..Default::default()
+            };
+        };
+        // First layer: W pushes the left stick up, the left button is RT,
+        // the mouse looks.
+        set(b"W", keymap::MOUSE_LEFT);
+        hub.poll();
+        let first = read();
+        assert_eq!(
+            (first.left_y, first.right_trigger, first.right_x),
+            (1.0, 1.0, 0.5)
+        );
+        // A short press of F presses Y and switches the layer on release.
+        set(b"F", 0);
+        hub.poll();
+        assert_eq!(read().buttons, Y);
+        set(&[], 0);
+        hub.poll();
+        assert_eq!(hub.state().keymap.as_ref().unwrap().layer(), "second");
+        // Second layer: W is RT, S is LT, no mouse look.
+        set(b"W", 0);
+        hub.poll();
+        let w = read();
+        assert_eq!(
+            (w.right_trigger, w.left_trigger, w.left_y, w.right_x),
+            (1.0, 0.0, 0.0, 0.0)
+        );
+        set(&[b'S', 0x20], 0);
+        hub.poll();
+        let s = read();
+        assert_eq!((s.right_trigger, s.left_trigger), (0.0, 1.0));
+        assert_eq!(s.buttons, RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn the_flat_tables_keep_the_mouse_on_the_triggers_shoulders_and_r3() {
+        let mouse = MouseState {
+            look_x: -0.3,
+            look_y: 0.2,
+            buttons: keymap::MOUSE_LEFT | keymap::MOUSE_MIDDLE | keymap::WHEEL_DOWN,
+        };
+        assert_eq!(
+            flat_mouse_pad(mouse),
+            PadState {
+                buttons: RIGHT_STICK | RIGHT_SHOULDER,
+                right_trigger: 1.0,
+                right_x: -0.3,
+                right_y: 0.2,
+                ..Default::default()
+            }
+        );
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = MouseState {
+            buttons: keymap::MOUSE_RIGHT | keymap::WHEEL_UP,
+            ..Default::default()
+        };
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                buttons: LEFT_SHOULDER,
+                left_trigger: 1.0,
+                ..Default::default()
+            }
+        );
+        release(r);
     }
 }

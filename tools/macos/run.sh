@@ -15,6 +15,13 @@
 # Like every variable set here, MACBOX_MUTE=1 (silence the title's audio,
 # for automated runs) reaches gdk-run.exe through Wine's environment.
 set -e
+# A keymap file (MACBOX_KEYMAP, not the built-in `pc` or `legacy`) relative
+# to where we were started; it becomes a Wine path below.
+case "${MACBOX_KEYMAP:-}" in
+    */*|*.toml)
+        [ -f "$MACBOX_KEYMAP" ] && MACBOX_KEYMAP="$(cd "$(dirname "$MACBOX_KEYMAP")" && pwd)/$(basename "$MACBOX_KEYMAP")"
+        ;;
+esac
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
@@ -180,7 +187,7 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYMAP; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

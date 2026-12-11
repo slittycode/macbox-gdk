@@ -3752,11 +3752,13 @@ static NTSTATUS archive_stats(void *p)
 }
 
 // 18: polls accumulated native AppKit relative mouse motion, scroll wheel,
-// and latched mouse buttons (LMB=bit0, RMB=bit1).
-struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok; };
+// and latched mouse buttons (LMB=bit0, RMB=bit1, MMB=bit2, X1=bit3, X2=bit4).
+// Takes the keyboard layer the FPS HUD shows (`hud_tag`).
+struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok, hud_tag; };
 static NTSTATUS poll_mouse(void *p)
 {
     struct poll_mouse_args *a = p;
+    atomic_store(&hud_keymap_tag, a->hud_tag);
     os_unfair_lock_lock(&mouse_lock);
     a->dx = mouse_dx;
     a->dy = mouse_dy;

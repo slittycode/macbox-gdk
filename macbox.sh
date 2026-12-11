@@ -69,7 +69,11 @@ Paths & Caches:
   --config <file>                 Config file path (MACBOX_CONFIG)
 
 Input (Keyboard & Mouse):
-  --keymap <pc|legacy>            Keyboard layout (default: pc — true PC gaming binds)
+  --keymap <pc|legacy|file.toml>  Keyboard layout (MACBOX_KEYMAP; default: pc):
+                                    pc        one flat table of PC binds
+                                    legacy    the original table
+                                    <file>    a layered keymap, see
+                                              docs/keymaps/example.toml
   --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.0)
   --mouse-deadzone <float>        Right-stick deadzone compensation (default: 0.16)
   --no-steer-ramp                 Disable smooth analog steering ramp on A/D
@@ -520,6 +524,10 @@ else
     echo "macbox: using preset '$PRESET'"
 fi
 echo "macbox: controls: click window to capture mouse, F8 to release, WASD move, Space jump, Shift sprint"
+case "$ENV_KEYMAP" in
+    ""|pc|legacy) ;;
+    *) echo "macbox: keymap '$ENV_KEYMAP': layered keymap file; the FPS HUD shows the active layer (a file that does not load falls back to pc, see the log)" ;;
+esac
 
 export_if_set() {
     if [ -n "$2" ]; then

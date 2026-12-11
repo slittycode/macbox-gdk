@@ -207,6 +207,8 @@ pub(crate) struct PollMouseArgs {
     pub(crate) buttons: u64,
     pub(crate) captured: u64,
     pub(crate) ok: u64,
+    /// In: the keyboard layer for the FPS HUD (`metal_poll_mouse`).
+    pub(crate) hud_tag: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

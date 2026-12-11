@@ -284,6 +284,7 @@ dependencies = [
  "miniz_oxide",
  "opus-pure",
  "tempfile",
+ "toml",
  "tracing",
  "windows",
  "windows-core",
