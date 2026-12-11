@@ -898,6 +898,46 @@ impl Staging {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Update unmapped-page state and select changed subresources for either
+    /// the regular or background-worker refresh.
+    fn touched_subresources(
+        &self,
+        last: &mut Last,
+        copy: &[(usize, usize)],
+        zero: &[(usize, usize)],
+        untracked: &[(usize, usize)],
+    ) -> Vec<usize> {
+        let (start, size) = self.title_range();
+        let page = crate::watch::PAGE;
+        for &(f, e) in copy {
+            for p in f / page..e.div_ceil(page) {
+                last.unmapped.remove(&p);
+            }
+        }
+        for &(f, e) in zero {
+            for p in f / page..e.div_ceil(page) {
+                last.unmapped.insert(p);
+            }
+        }
+        let n = self.footprints.len();
+        last.states.resize(n, TrackedSubresource::Unknown);
+        let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
+            runs.iter().any(|&(f, e)| f - start < b && a < e - start)
+        };
+        (0..n)
+            .filter(|&i| {
+                let (a, b) = self.spans.get(i).copied().unwrap_or((0, size));
+                let dirty_untracked = overlaps(untracked, a, b);
+                if !overlaps(copy, a, b) && !overlaps(zero, a, b) && !dirty_untracked {
+                    return false;
+                }
+                dirty_untracked
+                    || !(last.states[i] == TrackedSubresource::AllZero
+                        && all_pages_unmapped(&last.unmapped, start + a, start + b))
+            })
+            .collect()
+    }
+
     /// mac (E2c of flights, `MACBOX_FLIGHTS_WITH=alias,uploads2`): how the
     /// upload check of a submission prepared beside the one left reads it
     /// (`crate::flights::beside`): whether it changed; whether it is
@@ -972,34 +1012,8 @@ impl Staging {
                 return WorkerRefresh::Unchanged;
             }
             let page = crate::watch::PAGE;
-            for &(f, e) in &copy {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.remove(&p);
-                }
-            }
-            for &(f, e) in &zero {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.insert(p);
-                }
-            }
-            let n = self.footprints.len();
-            last.states.resize(n, TrackedSubresource::Unknown);
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
-                runs.iter().any(|&(f, e)| f - start < b && a < e - start)
-            };
-            let touched: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    let (a, b) = span(i);
-                    let dirty_untracked = overlaps(&untracked, a, b);
-                    if !overlaps(&copy, a, b) && !overlaps(&zero, a, b) && !dirty_untracked {
-                        return false;
-                    }
-                    dirty_untracked
-                        || !(last.states[i] == TrackedSubresource::AllZero
-                            && all_pages_unmapped(&last.unmapped, start + a, start + b))
-                })
-                .collect();
+            let touched = self.touched_subresources(last, &copy, &zero, &untracked);
             if touched.is_empty() {
                 return WorkerRefresh::Unchanged;
             }
@@ -1165,40 +1179,11 @@ impl Staging {
                 return (0, None);
             }
             let page = crate::watch::PAGE;
-            for &(f, e) in &copy {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.remove(&p);
-                }
-            }
-            for &(f, e) in &zero {
-                for p in f / page..e.div_ceil(page) {
-                    last.unmapped.insert(p);
-                }
-            }
             // Only the subresources in the pages that changed (streamed
             // textures change page by page; a whole re-read and detile of
             // each cost up to 430 MB a frame, run integ2).
-            let n = self.footprints.len();
-            last.states.resize(n, TrackedSubresource::Unknown);
             let span = |i: usize| self.spans.get(i).copied().unwrap_or((0, size));
-            let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
-                runs.iter().any(|&(f, e)| f - start < b && a < e - start)
-            };
-            let touched: Vec<usize> = (0..n)
-                .filter(|&i| {
-                    let (a, b) = span(i);
-                    let dirty_untracked = overlaps(&untracked, a, b);
-                    if !overlaps(&copy, a, b) && !overlaps(&zero, a, b) && !dirty_untracked {
-                        return false;
-                    }
-                    // Already uploaded as all-zeros and every page of the
-                    // subresource is currently unmapped: nothing to read,
-                    // hash, detile, or upload.
-                    dirty_untracked
-                        || !(last.states[i] == TrackedSubresource::AllZero
-                            && all_pages_unmapped(&last.unmapped, start + a, start + b))
-                })
-                .collect();
+            let touched = self.touched_subresources(last, &copy, &zero, &untracked);
             // mac: `MACBOX_ALIAS_PHYSICAL=verify`: textures over view memory.
             if !touched.is_empty() {
                 crate::alias_verify::texture(start, size, &copy);
@@ -2751,6 +2736,40 @@ pub(crate) mod tests {
         // SAFETY: pairs with `Map` above.
         unsafe { buffer.Unmap(0, None) };
         value
+    }
+
+    #[test]
+    fn touched_subresources_tracks_mappings_and_untracked_changes() {
+        let page = crate::watch::PAGE;
+        let mem = PlaceholderPages::new(2);
+        let Some((obj, s)) = linear_rgba8_staging(mem.base, 128, 128, 2) else {
+            return; // no host GPU here
+        };
+        let start = mem.base;
+        let mut last = Last::default();
+
+        // A newly unmapped slice must be initialized, then can be skipped
+        // once its last upload is known to be all zero.
+        let zero = [(start, start + page)];
+        assert_eq!(s.touched_subresources(&mut last, &[], &zero, &[]), vec![0]);
+        assert_eq!(last.states.len(), 2);
+        assert!(last.unmapped.contains(&(start / page)));
+        last.states[0] = TrackedSubresource::AllZero;
+        assert!(s.touched_subresources(&mut last, &[], &zero, &[]).is_empty());
+
+        // An untracked write still requires checking an all-zero slice.
+        let untracked = [(start + page / 2, start + page)];
+        assert_eq!(s.touched_subresources(&mut last, &[], &[], &untracked), vec![0]);
+
+        // A mapped notification clears the old unmapped state. If both kinds
+        // of notification overlap, zero is applied last.
+        let copy = [(start, start + 2 * page)];
+        assert_eq!(s.touched_subresources(&mut last, &copy, &zero, &[]), vec![1]);
+        assert!(last.unmapped.contains(&(start / page)));
+        assert_eq!(s.touched_subresources(&mut last, &copy, &[], &[]), vec![0, 1]);
+        assert!(last.unmapped.is_empty());
+
+        release_staging(obj, s);
     }
 
     /// Tracked refreshes split mapped and unmapped pages via `take_split`:
