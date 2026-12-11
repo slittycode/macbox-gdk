@@ -1479,12 +1479,19 @@ static NTSTATUS init(void *p)
             NSError *e = nil;
             const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
             if (pcbr && pcbr[0] == '1' && pcbr[1] == '\0') per_cb_residency = 1;
-            // Detached residency (`MACBOX_METAL_RESIDENCY_DETACH=1`, default on):
+            // Detached residency (`MACBOX_METAL_RESIDENCY_DETACH=1`, normally on):
             // keep sets resident via `requestResidency` instead of attaching to `queue`,
             // avoiding macOS IOGPU's `wired + set_size` double-count unwire/rewire stalls
-            // once the working set crosses half the wired limit.
+            // once the working set crosses half the wired limit. With GPU
+            // validation, detached sets can leave indirect resources unrecognized;
+            // default to queue attachment while respecting an explicit override.
             const char *rdet = getenv("MACBOX_METAL_RESIDENCY_DETACH");
-            residency_detach = (!per_cb_residency) && (!rdet || strcmp(rdet, "0") != 0);
+            const char *validation = getenv("MTL_SHADER_VALIDATION");
+            int gpu_validation = validation && strcmp(validation, "1") == 0;
+            residency_detach = (!per_cb_residency)
+                && (rdet ? strcmp(rdet, "0") != 0 : !gpu_validation);
+            if (!rdet && gpu_validation && !per_cb_residency)
+                fprintf(stderr, "macbox_metal: attaching residency sets to the queue for GPU validation\n");
             const char *rkeep = getenv("MACBOX_METAL_RESIDENCY_KEEP");
             if (rkeep && rkeep[0]) {
                 long ms = strtol(rkeep, NULL, 10);
