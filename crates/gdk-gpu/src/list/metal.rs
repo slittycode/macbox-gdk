@@ -167,6 +167,9 @@ pub(crate) struct Segment {
     keep: Vec<Arc<MetalTexture>>,
     /// Shadowed typed-buffer SRVs synced by `K_SHADOW_SYNC` in this segment, kept alive until GPU completion.
     keep_shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
+    /// `ShadowSyncInfo` dirty generations captured for each entry in `keep_shadows`,
+    /// acknowledged in `metal::queue` once this segment is actually submitted.
+    shadow_sync_gens: Vec<u64>,
     /// Staging memory of the uploads it records (copy sources brought up
     /// to date), kept until then.
     staging: Vec<crate::metal::texture::Staging>,
@@ -265,12 +268,23 @@ impl Segment {
     pub(crate) fn finish_downloads(&self) {
         for d in &self.buffer_downloads {
             if d.len > 0 {
-                let _writing = crate::watch::writing(d.dst_va as usize, d.len);
-                crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                {
+                    let _writing = crate::watch::writing(d.dst_va as usize, d.len);
+                    crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                }
+                crate::descriptor::metal::mark_shadows_dirty_range(d.dst_va, d.len as u64);
             }
         }
         for &(at, len) in &self.gpu_writes {
             crate::watch::notify_written(at, len);
+        }
+    }
+
+    /// Acknowledges the shadow refresh generations recorded in this segment
+    /// once it is actually submitted to the Metal queue.
+    pub(crate) fn ack_shadow_syncs(&self) {
+        if !self.keep_shadows.is_empty() {
+            crate::descriptor::metal::ack_shadow_syncs(&self.keep_shadows, &self.shadow_sync_gens);
         }
     }
 }
@@ -385,6 +399,8 @@ pub(crate) struct Recording {
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
+    /// Highest `ShadowSyncInfo::dirty_gen` already refreshed in this segment, keyed by shadow id.
+    synced_shadows: std::collections::HashMap<u64, u64>,
 }
 
 fn wave_plan_enabled() -> bool {
@@ -1226,19 +1242,19 @@ impl Recording {
         if !crate::descriptor::metal::has_live_shadow_typed() {
             return;
         }
-        let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
+        let dirty = crate::descriptor::metal::dirty_shadow_typed(&self.synced_shadows);
         if dirty.is_empty() {
             return;
         }
-        self.flush_compute_wave();
         let mut emitted = false;
-        for tv in dirty {
+        for (tv, dirty_gen) in dirty {
             let Some(sh) = tv.shadow.as_ref() else { continue };
             let Some(pl) = self.translate_cached(sh.address, sh.src_bytes) else { continue };
             if (pl.left as u64) < sh.src_bytes {
                 continue;
             }
             if !emitted {
+                self.flush_compute_wave();
                 self.current.stream.barrier_scoped(crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
                 emitted = true;
             }
@@ -1251,7 +1267,9 @@ impl Recording {
                 sh.count,
                 sh.widen_w,
             );
+            self.synced_shadows.insert(sh.id, dirty_gen);
             self.current.keep_shadows.push(tv);
+            self.current.shadow_sync_gens.push(dirty_gen);
         }
         if emitted {
             self.current.stream.barrier();
@@ -1604,6 +1622,7 @@ impl Recording {
         }
         self.cache_unmap_epoch = 0;
         self.cache_grow_epoch = 0;
+        self.synced_shadows.clear();
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -4534,6 +4553,7 @@ impl Recording {
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     s.barrier();
+                    crate::descriptor::metal::mark_shadows_dirty_range(base as u64 + offset, bytes);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
@@ -5128,6 +5148,147 @@ mod tests {
         assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
         assert_eq!(got, vec![0x5a; 64], "submitted list must refresh the shadow");
         assert_eq!(refreshes, 1, "discarded recording must not consume the next list's refresh");
+    }
+
+    /// Concurrent unsubmitted recordings must not steal each other's refresh,
+    /// submitting a segment must clear refreshes up to its captured generation,
+    /// and a newer write before submission must survive that acknowledgement.
+    #[test]
+    fn submitted_segment_acknowledges_shadow_refresh_without_clobbering_newer_writes() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let (src, dst) = (alloc(), alloc());
+        assert_ne!(src, 0);
+        assert_ne!(dst, 0);
+        crate::metal::memory::wrap(src as usize, 1 << 16);
+        let dst_wrap = m.wrap(dst as *const u8, 1 << 16).expect("destination wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(src, dst_wrap.handle);
+
+        let mut first = Recording::default();
+        first.sync_dirty_shadows();
+        first.sync_dirty_shadows();
+        assert_eq!(first.current.keep_shadows.len(), 1, "same recording deduplicates refresh");
+
+        let mut second = Recording::default();
+        second.sync_dirty_shadows();
+        assert_eq!(second.current.keep_shadows.len(), 1, "concurrent recording still gets refresh");
+
+        first.close();
+        for seg in &first.done {
+            seg.ack_shadow_syncs();
+        }
+        let mut third = Recording::default();
+        third.sync_dirty_shadows();
+        assert_eq!(third.current.keep_shadows.len(), 0, "submitted refresh suppresses redundant sync");
+
+        crate::descriptor::metal::mark_shadows_dirty_range(src, 64);
+        second.close();
+        for seg in &second.done {
+            seg.ack_shadow_syncs();
+        }
+        let mut fourth = Recording::default();
+        fourth.sync_dirty_shadows();
+        assert_eq!(fourth.current.keep_shadows.len(), 1, "older submission must not clobber newer dirty write");
+
+        drop((first, second, third, fourth));
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(src as usize, 0);
+        m.release(dst_wrap.handle);
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+        unsafe { VirtualFree(dst as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A texture download into a buffer invalidates overlapping shadow views.
+    #[test]
+    fn texture_download_refreshes_overlapping_shadow() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let tex = test_texture(64, 64, 28, 1);
+        let (source, _) = texture_memory(tex).expect("texture memory");
+        unsafe { std::slice::from_raw_parts_mut(source.cast_mut(), 64 * 64 * 4) }.fill(0x5a);
+        let buf = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(buf).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!dst.is_null());
+        let wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(at as u64, wrap.handle);
+        // Ignore any refresh due to activation: the copy must dirty the view.
+        let _ = crate::descriptor::metal::take_dirty_shadow_typed();
+        let footprint = PlacedFootprint { offset: 0, format: 28, width: 64, height: 64, depth: 1, row_pitch: 256 };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&CopyLocation::placed(buf, footprint), [0; 3], &CopyLocation::whole(tex), None));
+        r.sync_dirty_shadows();
+        r.close();
+        for seg in &r.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst.cast::<u8>(), 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(r);
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(wrap.handle);
+        unsafe { VirtualFree(dst, 0, MEM_RELEASE) };
+        crate::object::release_ref(buf);
+        crate::object::release_ref(tex);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "the downloaded bytes must reach the shadow");
+    }
+
+    /// A staged texture download invalidates its shadow when the CPU copy completes.
+    #[test]
+    fn staged_texture_download_refreshes_overlapping_shadow() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        let tex = test_texture(256, 128, 28, 1);
+        let (source, _) = texture_memory(tex).expect("texture memory");
+        unsafe { std::slice::from_raw_parts_mut(source.cast_mut(), 256 * 128 * 4) }.fill(0x5a);
+        let buf = test_buffer(2 << 16);
+        let (at, _) = buffer_bytes(buf).expect("buffer memory");
+        // Wrap only the first half, forcing a staged download across the boundary.
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!dst.is_null());
+        let wrap = m.wrap(dst.cast(), 1 << 16).expect("shadow wrap");
+        let tv = crate::descriptor::metal::test_live_shadow(at as u64, wrap.handle);
+        // Ignore any refresh due to activation: the copy must dirty the view.
+        let _ = crate::descriptor::metal::take_dirty_shadow_typed();
+        let footprint = PlacedFootprint { offset: 0, format: 28, width: 256, height: 128, depth: 1, row_pitch: 1024 };
+        let mut download = Recording::default();
+        assert!(download.copy_region(&CopyLocation::placed(buf, footprint), [0; 3], &CopyLocation::whole(tex), None));
+        assert_eq!(download.current.buffer_downloads.len(), 1, "the staged path must run");
+        download.close();
+        for seg in &download.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit download");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            seg.finish_downloads();
+        }
+        let mut reader = Recording::default();
+        reader.sync_dirty_shadows();
+        reader.close();
+        for seg in &reader.done {
+            let serial = m.submit_words(seg.stream.words()).expect("submit refresh");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        }
+        let got = unsafe { std::slice::from_raw_parts(dst.cast::<u8>(), 64) }.to_vec();
+        let errors_after = m.errors();
+        drop((download, reader));
+        crate::descriptor::metal::test_remove_live_shadow(&tv);
+        drop(tv);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(wrap.handle);
+        unsafe { VirtualFree(dst, 0, MEM_RELEASE) };
+        crate::object::release_ref(buf);
+        crate::object::release_ref(tex);
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(got, vec![0x5a; 64], "completed staged bytes must reach the shadow");
     }
 
     #[test]
