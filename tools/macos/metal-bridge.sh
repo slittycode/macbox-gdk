@@ -98,6 +98,8 @@ static _Atomic u64 rt_event_val = 0;
 static _Atomic u64 rt_event_waited = 0;
 static _Atomic u64 rt_tlas_event_val = 0;
 static _Atomic u64 rt_blas_inflight = 0;
+static id<MTLSharedEvent> queue_order_event;
+static u64 queue_order_seq;
 static int async_compute_on = 0;
 static _Atomic u64 last_direct_serial;
 static u64 last_compute_serial;
@@ -109,10 +111,13 @@ static u64 done_bits_inline[16];
 static u64 *done_bits = done_bits_inline;
 static size_t done_words = 16;
 static size_t done_pending;
-// Every resource is untracked, so Metal orders nothing by itself: `fence`
-// orders compute/blit/present transitions, while `rfence` tracks render-pass
-// fragment completion so consecutive barrier-free render passes can overlap
-// vertex/mesh tiling with the prior pass's fragment stage on Apple Silicon TBDR.
+// Every resource is untracked, so Metal orders nothing by itself:
+// `queue_order_event` orders separate command buffers on `queue` (so a faulted
+// CB can bump the shared event instead of wedging later CBs on an unsignaled
+// `MTLFence`), while `fence` and `rfence` order encoders strictly within a
+// single command buffer (`rfence` tracks render-pass fragment completion so
+// consecutive barrier-free render passes can overlap vertex/mesh tiling with
+// the prior pass's fragment stage on Apple Silicon TBDR).
 static id<MTLFence> fence;
 static id<MTLFence> rfence;
 static int rfence_armed;
@@ -1538,6 +1543,7 @@ static NTSTATUS init(void *p)
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
+            queue_order_event = [device newSharedEvent];
             const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
             async_compute_on = (ac && strcmp(ac, "1") == 0);
             if (async_compute_on) {
@@ -1609,7 +1615,7 @@ static NTSTATUS init(void *p)
             os_health_init();
             mfx_fg_init();
         }
-        if (!device || !queue || !event || !fence || !residency || !residency_wraps || !residency_recent) {
+        if (!device || !queue || !event || !queue_order_event || !fence || !residency || !residency_wraps || !residency_recent) {
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
@@ -3489,6 +3495,7 @@ static void *ap_worker_main(void *unused)
 
         @autoreleasepool {
             if (gpu_dead()) {
+                if (job.done_val > 0) bump_shared_event(ap_done_ev, job.done_val);
                 job.out_c = nil;
                 job.cur_c = nil;
                 job.ov_c = nil;
@@ -3775,17 +3782,16 @@ static NTSTATUS present(void *p)
 
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-async");
                                 u64 slot_wait_val = ap_slot_done_val[slot];
+                                if (queue_order_event && queue_order_seq > 0) {
+                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                                }
                                 if (ap_slot_done_val[slot] > 0) {
                                     [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
-                                [fg_blit waitForFence:fence];
-                                if (rfence_armed) {
-                                    [fg_blit waitForFence:rfence];
-                                    rfence_armed = 0;
-                                    render_barrier_pending = 0;
-                                }
+                                rfence_armed = 0;
+                                render_barrier_pending = 0;
                                 [fg_blit copyFromTexture:asrc sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
@@ -3840,6 +3846,8 @@ static NTSTATUS present(void *p)
                                 u64 done_val = ++ap_done_seq;
                                 ap_slot_done_val[slot] = done_val;
                                 [cb_interp encodeSignalEvent:ap_ready_ev value:ready_val];
+                                u64 fg_qseq = queue_order_event ? ++queue_order_seq : 0;
+                                if (fg_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_qseq];
 
                                 [fg_retain addObject:fg];
                                 int st_on = stats_enabled();
@@ -3851,6 +3859,8 @@ static NTSTATUS present(void *p)
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         gpu_error(done.error);
+                                        if (fg_qseq > 0) bump_shared_event(queue_order_event, fg_qseq);
+                                        bump_shared_event(ap_ready_ev, ready_val);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4) {
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -4034,14 +4044,13 @@ static NTSTATUS present(void *p)
                                 float fov_d = (isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = new_command_buffer(queue, 1, @"fg-interp-sync");
+                                if (queue_order_event && queue_order_seq > 0) {
+                                    [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                                }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
-                                [fg_blit waitForFence:fence];
-                                if (rfence_armed) {
-                                    [fg_blit waitForFence:rfence];
-                                    rfence_armed = 0;
-                                    render_barrier_pending = 0;
-                                }
+                                rfence_armed = 0;
+                                render_barrier_pending = 0;
                                 [fg_blit copyFromTexture:src sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
@@ -4125,15 +4134,17 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentBytes:&ihud length:sizeof(ihud) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
-                                [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
 
+                                u64 fg_sync_qseq = queue_order_event ? ++queue_order_seq : 0;
+                                if (fg_sync_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_sync_qseq];
                                 [fg_retain addObject:fg];
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         gpu_error(done.error);
+                                        if (fg_sync_qseq > 0) bump_shared_event(queue_order_event, fg_sync_qseq);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4) {
                                             fprintf(stderr, "macbox_metal: fg interp command buffer failed: code %ld, %s\n",
@@ -4187,16 +4198,14 @@ static NTSTATUS present(void *p)
             }
         }
         id<MTLCommandBuffer> commands = new_command_buffer(queue, 1, @"present");
+        if (queue_order_event && queue_order_seq > 0) {
+            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+        }
+        int pres_fence_armed = 0;
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             if (error_info_level() > 0) sblit.label = @"present-seed-blit";
-            [sblit waitForFence:fence];
-            if (rfence_armed) {
-                [sblit waitForFence:rfence];
-                rfence_armed = 0;
-                render_barrier_pending = 0;
-            }
             [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
                         sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
@@ -4204,13 +4213,13 @@ static NTSTATUS present(void *p)
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
             [sblit updateFence:fence];
             [sblit endEncoding];
+            pres_fence_armed = 1;
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (error_info_level() > 0) encoder.label = @"present-render";
-        // After every encoder submitted before it, and before the next frame
-        // overwrites the presented texture (all untracked).
-        [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
-        if (rfence_armed) [encoder waitForFence:rfence beforeStages:MTLRenderStageFragment];
+        // Cross-CB ordering is handled by `queue_order_event`; only wait on the
+        // intra-CB `fence` when `present-seed-blit` ran in this command buffer.
+        if (pres_fence_armed) [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (letterboxed) {
             [encoder setViewport:vp];
             [encoder setScissorRect:sc];
@@ -4233,10 +4242,11 @@ static NTSTATUS present(void *p)
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
-        [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        u64 pres_qseq = queue_order_event ? ++queue_order_seq : 0;
+        if (pres_qseq > 0) [commands encodeSignalEvent:queue_order_event value:pres_qseq];
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -4247,6 +4257,7 @@ static NTSTATUS present(void *p)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
                 gpu_error(done.error);
+                if (pres_qseq > 0) bump_shared_event(queue_order_event, pres_qseq);
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4) {
                     fprintf(stderr, "macbox_metal: present command buffer failed: code %ld, %s\n",
