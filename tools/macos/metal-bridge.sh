@@ -919,10 +919,12 @@ static void stats_maybe_report_locked(void)
     os_unfair_lock_lock(&residency_lock);
     u64 res_allocs = (residency ? residency.allocationCount : 0)
         + (residency_wraps ? residency_wraps.allocationCount : 0)
-        + (residency_recent ? residency_recent.allocationCount : 0);
+        + (residency_recent ? residency_recent.allocationCount : 0)
+        + (residency_rt ? residency_rt.allocationCount : 0);
     u64 res_bytes = (residency ? residency.allocatedSize : 0)
         + (residency_wraps ? residency_wraps.allocatedSize : 0)
-        + (residency_recent ? residency_recent.allocatedSize : 0);
+        + (residency_recent ? residency_recent.allocatedSize : 0)
+        + (residency_rt ? residency_rt.allocatedSize : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 gap_ns = atomic_exchange(&gstats_gpu_gap_ns, 0);
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
@@ -1143,10 +1145,12 @@ static void say_memory(const char *when)
     os_unfair_lock_lock(&residency_lock);
     u64 resident = (residency ? residency.allocatedSize : 0)
         + (residency_wraps ? residency_wraps.allocatedSize : 0)
-        + (residency_recent ? residency_recent.allocatedSize : 0);
+        + (residency_recent ? residency_recent.allocatedSize : 0)
+        + (residency_rt ? residency_rt.allocatedSize : 0);
     u64 count = (residency ? residency.allocationCount : 0)
         + (residency_wraps ? residency_wraps.allocationCount : 0)
-        + (residency_recent ? residency_recent.allocationCount : 0);
+        + (residency_recent ? residency_recent.allocationCount : 0)
+        + (residency_rt ? residency_rt.allocationCount : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 refused = atomic_load(&wrap_refused_total);
     u64 locked = atomic_load(&mlock_locked_bytes);
@@ -1386,6 +1390,7 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
         if (residency) [cb useResidencySet:residency];
         if (residency_wraps) [cb useResidencySet:residency_wraps];
         if (residency_recent) [cb useResidencySet:residency_recent];
+        if (residency_rt) [cb useResidencySet:residency_rt];
     }
 }
 
@@ -2806,7 +2811,17 @@ struct fg_snap_args {
     uint32_t src_w, src_h;
     float mv_sx, mv_sy;
     uint32_t depth_rev, _pad;
+    uint32_t qx, rx, qy, ry;
 };
+
+static inline void fg_snap_ratio(uint32_t src, uint32_t dst, uint32_t *q_out, uint32_t *r_out)
+{
+    if (dst == 0) { *q_out = 0; *r_out = 0; return; }
+    uint32_t q = src / dst;
+    uint32_t rem = src % dst;
+    *q_out = q;
+    *r_out = rem ? (uint32_t)((((uint64_t)rem << 32) + (uint64_t)(dst - 1u)) / (uint64_t)dst) : 0u;
+}
 
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
 // resamples active DRS rect `src_w x src_h` into fixed `dst_w x dst_h` (avoiding
@@ -2823,7 +2838,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     static NSString *const src =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; };\n"
+        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; uint qx; uint rx; uint qy; uint ry; };\n"
         @"static inline bool mv_is_bad(float4 mv, FgSnapArgs a) {\n"
         @"    float2 px = mv.xy * float2(a.mv_sx, a.mv_sy);\n"
         @"    return !isfinite(mv.x) || !isfinite(mv.y)\n"
@@ -2863,8 +2878,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
         @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
         @"        ? gid\n"
-        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
-        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"        : uint2(min(a.src_w - 1u, gid.x * a.qx + mulhi(gid.x, a.rx)),\n"
+        @"                min(a.src_h - 1u, gid.y * a.qy + mulhi(gid.y, a.ry)));\n"
         @"    float d0 = src_d.read(sp);\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
@@ -2955,8 +2970,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
         @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
         @"        ? gid\n"
-        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
-        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"        : uint2(min(a.src_w - 1u, gid.x * a.qx + mulhi(gid.x, a.rx)),\n"
+        @"                min(a.src_h - 1u, gid.y * a.qy + mulhi(gid.y, a.ry)));\n"
         @"    float d0 = src_d.read(sp).r;\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"

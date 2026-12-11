@@ -2257,6 +2257,9 @@ static NTSTATUS submit(void *p)
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                uint32_t qx, rx, qy, ry;
+                                fg_snap_ratio((uint32_t)sw, (uint32_t)dw, &qx, &rx);
+                                fg_snap_ratio((uint32_t)sh, (uint32_t)dh, &qy, &ry);
                                 struct fg_snap_args sa = {
                                     (uint32_t)dw,
                                     (uint32_t)dh,
@@ -2266,6 +2269,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
                                     0u,
+                                    qx, rx, qy, ry,
                                 };
                                 ERR_AUX_COMPUTE("aux:fg-snap");
                                 COMPUTE
@@ -2449,6 +2453,7 @@ static NTSTATUS submit(void *p)
                                         isfinite(cmd_mv_sy) ? cmd_mv_sy : 1.0f,
                                         depth_rev ? 1u : 0u,
                                         0u,
+                                        1u, 0u, 1u, 0u,
                                     };
                                     ERR_AUX_COMPUTE("aux:fg-cmd-snap");
                                     COMPUTE
