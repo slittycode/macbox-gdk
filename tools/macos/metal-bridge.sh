@@ -6325,6 +6325,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 }
 
 OBJC
+sh "$(dirname "$0")/metal-barrier-batch.sh"
 sh "$(dirname "$0")/metal-bridge-submit.sh"
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \

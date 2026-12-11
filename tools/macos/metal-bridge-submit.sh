@@ -251,9 +251,10 @@ static NTSTATUS submit(void *p)
                 err_cenc_used = 1; \
             } \
         } while (0)
+        struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
@@ -478,6 +479,9 @@ static NTSTATUS submit(void *p)
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_SHADOW_SYNC) in_shadow_sync = 0;
+            // Any non-barrier command may access resources or change encoders.
+            // In particular, preserve write-after-read ordering across dispatches.
+            if (kind != K_BARRIER) rbar_clean.count = 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -794,9 +798,70 @@ static NTSTATUS submit(void *p)
                         if (eff == 0) {
                             st_bc_skip++;
                         } else if (n_res) {
-                            fn_c_rbar(compute, sel_c_rbar, bres, (NSUInteger)n_res);
-                            st_bc++;
-                            st_bc_res++;
+                            struct metal_barrier_batch batch = {0};
+                            for (u64 ri = 0; ri < n_res; ri++)
+                                metal_barrier_add(&batch, (uintptr_t)(__bridge void *)bres[ri]);
+                            int batch_scope = wanted;
+                            int subsumed = 0;
+                            // Only batch within an uninterrupted barrier run. Render
+                            // and blit barriers have side effects outside this path.
+                            if (!render && !blit) {
+                                while (at + len < a->words) {
+                                    u64 nh = w[at + len], nl = (nh >> 16) & 0xffff;
+                                    if ((nh & 0xffff) != K_BARRIER || !nl ||
+                                        nl > 9 || nl > a->words - (at + len)) break;
+                                    if (!(nh & K_BARRIER_NO_COMPUTE)) {
+                                        int nwanted = (nh & K_BARRIER_SCOPE_TEX_ONLY) ? 2
+                                            : ((nh & K_BARRIER_SCOPE_BUF_ONLY) ? 1 : 3);
+                                        int neff = compute_dirty & nwanted;
+                                        if (nl == 1) {
+                                            // Leave the covering barrier in the stream so
+                                            // its normal scope/dirty handling still runs.
+                                            subsumed = metal_barrier_scope_covers(neff, batch_scope);
+                                            break;
+                                        }
+                                        if (neff) {
+                                            size_t prior_count = batch.count;
+                                            const u64 *no = w + at + len + 1;
+                                            int valid = 1;
+                                            for (u64 ri = 0; ri < nl - 1; ri++) {
+                                                __unsafe_unretained id obj = OBJ(no[ri]);
+                                                if (!metal_barrier_add(&batch, (uintptr_t)(__bridge void *)obj)) {
+                                                    valid = 0;
+                                                    break;
+                                                }
+                                            }
+                                            if (!valid) {
+                                                batch.count = prior_count;
+                                                break;
+                                            }
+                                            batch_scope |= nwanted;
+                                        }
+                                    }
+                                    if (!(nh & K_BARRIER_NO_IND)) ind_c_saw_barrier = 1;
+                                    if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
+                                        render_barrier_pending = 1;
+                                    len += nl;
+                                    st_bc_skip++;
+                                }
+                            }
+                            __unsafe_unretained id<MTLResource> pending[METAL_BARRIER_BATCH_MAX];
+                            size_t n_pending = 0;
+                            if (!subsumed) {
+                                for (size_t i = 0; i < batch.count; i++) {
+                                    uintptr_t resource = batch.resources[i];
+                                    if (metal_barrier_contains(&rbar_clean, resource)) continue;
+                                    pending[n_pending++] = (__bridge id<MTLResource>)(void *)resource;
+                                    metal_barrier_add(&rbar_clean, resource);
+                                }
+                            }
+                            if (n_pending) {
+                                fn_c_rbar(compute, sel_c_rbar, pending, (NSUInteger)n_pending);
+                                st_bc++;
+                                st_bc_res++;
+                            } else {
+                                st_bc_skip++;
+                            }
                         } else {
                             MTLBarrierScope scope = 0;
                             if (eff & 1) scope |= MTLBarrierScopeBuffers;
@@ -831,9 +896,9 @@ static NTSTATUS submit(void *p)
             }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
-                // Keep small/medium 4-byte-aligned non-overlapping buffer copies inside an
+                // Keep up to 1 MiB of 4-byte-aligned non-overlapping buffer copies inside an
                 // active compute encoder to avoid COMPUTE -> BLIT -> COMPUTE fence drains.
-                if (compute && o[4] > 0 && o[4] <= 262144 && ((o[1] | o[3] | o[4]) & 3) == 0
+                if (compute && metal_inline_copy_fill_aligned(o[4], o[1] | o[3])
                     && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
                     __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(11);
                     if (cp) {
@@ -874,8 +939,8 @@ static NTSTATUS submit(void *p)
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
-                // Keep small/medium 4-byte-aligned buffer fills inside an active compute encoder.
-                if (compute && o[2] > 0 && o[2] <= 262144 && ((o[1] | o[2]) & 3) == 0) {
+                // Keep up to 1 MiB of 4-byte-aligned buffer fills inside an active compute encoder.
+                if (compute && metal_inline_copy_fill_aligned(o[2], o[1])) {
                     __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(12);
                     if (fp) {
                         ERR_AUX_COMPUTE("aux:fill");
