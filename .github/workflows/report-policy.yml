@@ -1,0 +1,91 @@
+name: Report policy
+
+# Checks the text of new and edited issues, pull requests and comments with
+# `cargo xtask report-lint`, then labels the thread and explains what to remove.
+# It only reads the text: it never checks out or runs a pull request's code.
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, edited]
+  # Inline comments on a pull request's diff, and review summaries.
+  pull_request_review_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  lint:
+    # A review with no text (a bare approval) has nothing to check.
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      (github.event_name != 'pull_request_review' || github.event.review.body)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The default branch's own code, never the pull request head. Review
+      # events would otherwise check out the pull request's merge commit.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Collect the text
+        env:
+          TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
+          BODY: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body || github.event.pull_request.body }}
+          IS_COMMENT: ${{ github.event.comment != null || github.event.review != null }}
+        run: |
+          if [ "$IS_COMMENT" = true ]; then
+            printf '%s\n' "$BODY" > "$RUNNER_TEMP/report.md"
+          else
+            printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$RUNNER_TEMP/report.md"
+          fi
+      # Restricted identifiers stay out of the repository (see docs/asset-policy.md).
+      - name: Load restricted terms
+        env:
+          TERMS: ${{ secrets.MACBOX_POLICY_TERMS }}
+        run: |
+          if [ -n "$TERMS" ]; then
+            printf '%s\n' "$TERMS" > "$RUNNER_TEMP/terms.txt"
+            echo "MACBOX_POLICY_TERMS=$RUNNER_TEMP/terms.txt" >> "$GITHUB_ENV"
+          fi
+      - name: Check
+        id: check
+        run: |
+          if ! cargo run --locked -q -p xtask -- report-lint "$RUNNER_TEMP/report.md" > "$RUNNER_TEMP/findings.txt"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/findings.txt"
+          # Shown on the run even where the token cannot label: GitHub gives
+          # review events on fork pull requests a read-only token.
+          sed -n 's/^POLICY: /::warning title=Report policy::/p' "$RUNNER_TEMP/findings.txt"
+      - name: Label and explain
+        if: steps.check.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          WHERE: ${{ github.event.comment.html_url || github.event.review.html_url || 'the description' }}
+        run: |
+          # One explanation per thread: later hits only keep the label. Read the
+          # labels now, not from the event: another run may have just added it.
+          # (No concurrency group: it would cancel a queued check of other text.)
+          if gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --jq '.[].name' | grep -qx policy-review; then exit 0; fi
+          gh label create policy-review --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Text may break the asset policy" 2>/dev/null || true
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" -f "labels[]=policy-review" > /dev/null
+          {
+            echo "This thread was flagged by the automatic asset-policy check (in $WHERE):"
+            echo
+            sed -n 's/^POLICY: /- /p' "$RUNNER_TEMP/findings.txt"
+            echo
+            echo "Please edit it to remove that material. MacBox GDK is title-agnostic: describe the title as \"a retail GDK title\", and share settings, numbers and trimmed logs instead of screenshots, files or links. See [docs/asset-policy.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/HEAD/docs/asset-policy.md). A maintainer removes the label once it's fixed."
+          } > "$RUNNER_TEMP/comment.md"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null

@@ -20,6 +20,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # The restricted-term inventory is a repository secret, never a file in
+      # the tree. Only pushes to main load it: a pull request from a branch of
+      # this repository would get the secret too, and its code runs below.
+      - name: Load restricted terms
+        if: github.event_name == 'push'
+        env:
+          TERMS: ${{ secrets.MACBOX_POLICY_TERMS }}
+        run: |
+          if [ -n "$TERMS" ]; then
+            printf '%s\n' "$TERMS" > "$RUNNER_TEMP/terms.txt"
+            echo "MACBOX_POLICY_TERMS=$RUNNER_TEMP/terms.txt" >> "$GITHUB_ENV"
+          fi
       - run: cargo run --locked -p xtask -- policy
 
   profile-report:

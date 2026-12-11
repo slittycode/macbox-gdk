@@ -2,6 +2,7 @@
 
 mod gdk_slots;
 mod policy;
+mod report_lint;
 mod wide_stores;
 
 use std::path::{Path, PathBuf};
@@ -25,6 +26,12 @@ enum Cmd {
         #[arg(long)]
         staged: bool,
     },
+    /// Check an issue, pull request or comment draft against the asset policy:
+    /// `cargo xtask report-lint draft.md` (or the text on stdin).
+    ReportLint {
+        /// The text to check; stdin when omitted.
+        file: Option<PathBuf>,
+    },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
     /// List the title's 256-bit stores for `MACBOX_PATCH_WIDE` (macOS):
@@ -45,6 +52,7 @@ fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::ReportLint { file } => report_lint::run(file.as_deref()),
         Cmd::WideStores { image } => wide_stores::run(&image),
         Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
         Cmd::InstallHooks => {
