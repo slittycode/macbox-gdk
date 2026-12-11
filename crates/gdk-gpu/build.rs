@@ -47,6 +47,20 @@ fn main() {
         println!("cargo:rerun-if-changed={src}");
         compile("cs_6_6", "main", std::path::Path::new(src), dst);
     }
+    // The helper compiler has no include handler: splice the shared header in.
+    println!("cargo:rerun-if-changed=src/metal/rt-bench-common.hlsli");
+    let common = std::fs::read_to_string("src/metal/rt-bench-common.hlsli").expect("read rt-bench-common.hlsli");
+    for (src, dst) in [
+        ("rt-bench-rayquery.hlsl", "metal-rt-bench-rayquery.dxil"),
+        ("rt-bench-software.hlsl", "metal-rt-bench-software.dxil"),
+    ] {
+        println!("cargo:rerun-if-changed=src/metal/{src}");
+        let source = std::fs::read_to_string(format!("src/metal/{src}")).expect("read a benchmark shader");
+        let spliced = out_dir.join(src);
+        std::fs::write(&spliced, source.replace("#include \"rt-bench-common.hlsli\"", &common))
+            .expect("write a spliced benchmark shader");
+        compile("cs_6_6", "main", &spliced, dst);
+    }
     let bare_source = out_dir.join("binding-test-bare.hlsl");
     let source = std::fs::read_to_string("src/metal/binding-test.hlsl").expect("read binding-test.hlsl");
     std::fs::write(&bare_source, format!("#define BARE 1\n{source}")).expect("write binding-test-bare.hlsl");

@@ -15,6 +15,8 @@ pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod rt;
+#[cfg(all(test, macbox_dxc_metal))]
+mod rt_bench;
 pub(crate) mod stream;
 pub(crate) mod texture;
 #[cfg(test)]

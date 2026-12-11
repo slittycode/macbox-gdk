@@ -4218,7 +4218,7 @@ static NTSTATUS rt_build(void *p)
             pthread_mutex_lock(&submit_lock);
             if (!rt_queue) {
                 rt_queue = [device newCommandQueue];
-                if (rt_queue && residency_rt && !residency_detach) [rt_queue addResidencySet:residency_rt];
+                if (rt_queue && residency_rt) [rt_queue addResidencySet:residency_rt];
                 if (rt_queue && residency) [rt_queue addResidencySet:residency];
                 if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
                 if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
