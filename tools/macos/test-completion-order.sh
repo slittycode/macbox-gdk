@@ -38,6 +38,7 @@ static void reset(void) {
     done_words = 16;
     memset(done_bits_inline, 0, sizeof(done_bits_inline));
     done_contiguous = 0;
+    done_pending = 0;
     atomic_store(&observed, 0);
     stopped = fail_alloc = 0;
 }
@@ -67,6 +68,13 @@ int main(void) {
     for (u64 i = 4; i < 2050; i++) mark_serial_done(i);
     expect(2050, "mixed drain");
     reset();
+    for (u64 i = 1; i <= 1013; i++) mark_serial_done(i);
+    mark_serial_done(2100); mark_serial_done(4100);
+    expect(1013, "growth across ring boundary");
+    for (u64 i = 1014; i < 4100; i++) mark_serial_done(i);
+    expect(4100, "ring growth drain");
+    if (done_words != 16) return 5;
+    reset();
     u64 shuffled[6000];
     unsigned char seen[6001] = {0};
     for (size_t i = 0; i < 6000; i++) shuffled[i] = i + 1;
@@ -92,7 +100,8 @@ int main(void) {
     }
     for (size_t i = 0; i < 4; i++) if (pthread_join(threads[i], NULL) != 0) return 4;
     expect(8000, "concurrent completions");
-    reset(); fail_alloc = 1; mark_serial_done(1026); expect(0, "allocation failure");
+    reset(); mark_serial_done(50); fail_alloc = 1;
+    mark_serial_done(1026); expect(0, "allocation failure");
     fail_alloc = 0; mark_serial_done(1026);
     for (u64 i = 1; i < 1026; i++) mark_serial_done(i);
     expect(1026, "allocation retry");

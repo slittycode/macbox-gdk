@@ -90,6 +90,7 @@ static u64 done_contiguous;
 static u64 done_bits_inline[16];
 static u64 *done_bits = done_bits_inline;
 static size_t done_words = 16;
+static size_t done_pending;
 // Every resource is untracked, so Metal orders nothing by itself: `fence`
 // orders compute/blit/present transitions, while `rfence` tracks render-pass
 // fragment completion so consecutive barrier-free render passes can overlap
@@ -584,12 +585,13 @@ static void mark_serial_done(u64 serial)
             // Teardown deliberately unblocks all outstanding work.
             done_contiguous = serial;
             memset(done_bits, 0, done_words * sizeof(*done_bits));
+            done_pending = 0;
         } else {
             if (diff / 64 >= done_words) {
                 u64 need = diff / 64 + 1;
                 size_t words = done_words;
-                while (words < need && words <= SIZE_MAX / 2 / sizeof(*done_bits)) words *= 2;
-                if (words < need || words > SIZE_MAX / sizeof(*done_bits)) {
+                while (words < need && words <= SIZE_MAX / 2 / 64) words *= 2;
+                if (words < need || words > SIZE_MAX / 64) {
                     fprintf(stderr, "macbox_metal: completion window is too large\n");
                     goto publish_done;
                 }
@@ -598,32 +600,39 @@ static void mark_serial_done(u64 serial)
                     fprintf(stderr, "macbox_metal: cannot grow completion window\n");
                     goto publish_done;
                 }
-                memcpy(grown, done_bits, done_words * sizeof(*grown));
+                // The window is a ring indexed by serial. Remap its live bits
+                // before changing its power-of-two capacity.
+                size_t old_mask = done_words * 64 - 1, new_mask = words * 64 - 1;
+                for (size_t i = 1; i <= old_mask + 1; i++) {
+                    u64 n = done_contiguous + i;
+                    size_t old = (size_t)n & old_mask, next = (size_t)n & new_mask;
+                    if (done_bits[old >> 6] & (1ull << (old & 63)))
+                        grown[next >> 6] |= 1ull << (next & 63);
+                }
                 if (done_bits != done_bits_inline) free(done_bits);
                 done_bits = grown;
                 done_words = words;
             }
-            done_bits[diff >> 6] |= (1ull << (diff & 63));
-            int advanced = 0;
-            while (done_bits[0] & 1ull) {
+            size_t mask = done_words * 64 - 1, index = (size_t)serial & mask;
+            u64 bit = 1ull << (index & 63);
+            if (!(done_bits[index >> 6] & bit)) {
+                done_bits[index >> 6] |= bit;
+                done_pending++;
+            }
+            while (done_pending) {
+                index = (size_t)(done_contiguous + 1) & mask;
+                bit = 1ull << (index & 63);
+                if (!(done_bits[index >> 6] & bit)) break;
+                done_bits[index >> 6] &= ~bit;
+                done_pending--;
                 done_contiguous++;
-                advanced = 1;
-                for (size_t i = 0; i + 1 < done_words; i++) {
-                    done_bits[i] = (done_bits[i] >> 1) | (done_bits[i + 1] << 63);
-                }
-                done_bits[done_words - 1] >>= 1;
             }
-            // Return to the small, fast window once the far completions drain.
-            if (advanced && done_words > 16) {
-                int far = 0;
-                for (size_t i = 16; i < done_words; i++) far |= done_bits[i] != 0;
-                if (!far) {
-                    memcpy(done_bits_inline, done_bits, sizeof(done_bits_inline));
-                    free(done_bits);
-                    done_bits = done_bits_inline;
-                    done_words = 16;
-                }
-            }
+        }
+        if (!done_pending && done_words > 16) {
+            free(done_bits);
+            memset(done_bits_inline, 0, sizeof(done_bits_inline));
+            done_bits = done_bits_inline;
+            done_words = 16;
         }
     }
 publish_done:;
