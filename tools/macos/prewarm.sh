@@ -19,8 +19,22 @@ cd "$(dirname "$0")/../.."
 EXE="$1"
 shift
 TIMEOUT="${MACBOX_PREWARM_TIMEOUT:-600}"
+case "$TIMEOUT" in
+    *[!0-9]*) echo "macbox prewarm: MACBOX_PREWARM_TIMEOUT must be a positive number of seconds" >&2; exit 1 ;;
+esac
+[ "$TIMEOUT" -gt 0 ] 2>/dev/null || { echo "macbox prewarm: MACBOX_PREWARM_TIMEOUT must be a positive number of seconds" >&2; exit 1; }
 LOG="$(mktemp -t macbox-prewarm.XXXXXX.log)"
-trap 'rm -f "$LOG"' EXIT
+PID=""
+cleanup() {
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -f "$LOG"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "macbox prewarm: launching with MACBOX_PREWARM_ALL=1 (timeout=${TIMEOUT}s)..."
 echo "macbox prewarm: waiting for title to create and compile all pipelines..."
@@ -42,6 +56,7 @@ plain_log() { sed "s/${ESC}\[[0-9;]*m//g" "$LOG" 2>/dev/null; }
 ELAPSED=0
 IDLE=0
 LAST_PIPES=""
+COMPLETE=0
 while kill -0 "$PID" 2>/dev/null && [ "$ELAPSED" -lt "$TIMEOUT" ]; do
     sleep 5
     ELAPSED=$((ELAPSED + 5))
@@ -57,10 +72,27 @@ while kill -0 "$PID" 2>/dev/null && [ "$ELAPSED" -lt "$TIMEOUT" ]; do
     # have appeared for 20 seconds (ensures binary archive shards finish flushing).
     if [ "$IDLE" -ge 20 ] && plain_log | grep -q 'host pipelines all made'; then
         echo "macbox prewarm: all created pipelines compiled ($LAST_PIPES) in ${ELAPSED}s!"
+        COMPLETE=1
         break
     fi
 done
 
-kill -TERM "$PID" 2>/dev/null || true
-wait "$PID" 2>/dev/null || true
-echo "macbox prewarm: done. Your shader and Metal caches are now warm."
+if [ "$COMPLETE" -eq 1 ]; then
+    kill -TERM "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    echo "macbox prewarm: done. Your shader and Metal caches are now warm."
+    exit 0
+fi
+
+if kill -0 "$PID" 2>/dev/null; then
+    kill -TERM "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    echo "macbox prewarm: timed out after ${TIMEOUT}s before completion was confirmed." >&2
+else
+    status=0
+    wait "$PID" || status=$?
+    echo "macbox prewarm: process exited (status $status) before completion was confirmed." >&2
+fi
+echo "macbox prewarm: the caches may be incomplete; recent output follows:" >&2
+plain_log | tail -n 30 >&2
+exit 1

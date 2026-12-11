@@ -43,6 +43,13 @@ jobs:
       - name: Metal test-log gate
         run: sh tools/macos/tests/check-metal-log.sh
 
+  prewarm-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/macos/tests/prewarm-failures.sh
+      - run: sh tools/macos/tests/prewarm-progress.sh
+
   check-windows:
     runs-on: windows-latest
     timeout-minutes: 60
