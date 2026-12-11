@@ -569,7 +569,8 @@ static _Atomic u64 *gpu_word;
 static u64 now_ns(void)
 {
     static mach_timebase_info_data_t base;
-    if (!base.denom) mach_timebase_info(&base);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&base); });
     return mach_absolute_time() * base.numer / base.denom;
 }
 
