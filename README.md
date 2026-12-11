@@ -279,6 +279,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_COALESCE_READ_MISSES` | `0`, `1` | `1` (on Metal) | Coalesce title-memory read-miss atomic marks in single-exit shaders into a single branch + atomic flush before `ret`, removing inner-loop atomics and branches while preserving miss learning. |
 | `MACBOX_UAV_SIZE_LEVEL0` / `MACBOX_CODE_TABLE_LOADS` | `0`, `1` | `1` | Level-0 UAV size queries and code-table load handling. |
 | `MACBOX_SHADER_LOOP_LIMIT` | integer | default | Override translated shader loop iteration guard limit. |
+| `MACBOX_MSL_MAX_REDUCIBLE_BLOCKS` | integer, `0` = no limit | `16` | Only with `MACBOX_METAL_DIRECT_MSL=1`. Compute kernels whose control flow can't be emitted as structured MSL fall back to a chain of `if (_n == k)` steps; kernels with more basic blocks than this are built through DXIL and the IR converter instead. Higher keeps more kernels on Direct MSL but risks long step chains that raise register pressure and GPU time; lower sends more to DXIL. The default was measured on a single M5 Max workload; other Apple GPU families may want another value. |
 | `MACBOX_SKIP_PIPELINES` | comma-separated hashes | unset | Skip specific shader hashes for A/B debugging. |
 
 ### Input (Keyboard, Mouse & Gamepad)

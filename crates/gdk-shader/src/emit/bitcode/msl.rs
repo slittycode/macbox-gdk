@@ -193,6 +193,22 @@ fn msl_max_insts() -> usize {
     })
 }
 
+/// Largest CFG, in basic blocks, that the reducible `if (_n == k)` fallback
+/// will emit; bigger kernels go through DXIL instead. 0 = no limit. The
+/// default was measured on one M5 Max workload; other GPU families may want
+/// another value.
+fn msl_max_reducible_blocks() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("MACBOX_MSL_MAX_REDUCIBLE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_MAX_REDUCIBLE_BLOCKS)
+    })
+}
+
+const DEFAULT_MAX_REDUCIBLE_BLOCKS: usize = 16;
+
 pub(crate) fn emit_compute_msl(m: &Module, map: &MslRootMap) -> Result<String, &'static str> {
     if m.blocks.is_empty() {
         return Err("empty_module");
@@ -598,6 +614,13 @@ impl<'a> Emitter<'a> {
                 false
             };
             if !structured_ok {
+                // Large topological `if (_n == k)` chains defeat Clang jump-threading
+                // and inflate register pressure on Apple GPUs; let DXIL + the IR
+                // converter handle them with native CFG branches instead.
+                let max_blocks = msl_max_reducible_blocks();
+                if max_blocks > 0 && self.rpo.len() > max_blocks {
+                    return Err("reducible_cfg_too_large");
+                }
                 self.out.truncate(body_start);
                 self.tmp_id = saved_tmp;
                 let all_nodes: HashSet<usize> = (0..self.rpo.len()).collect();
@@ -3057,5 +3080,70 @@ mod tests {
         assert!(arms.iter().any(|a| a.last().is_some_and(|l| l == "continue;")), "{msl}");
         assert!(arms.iter().any(|a| a.last().is_some_and(|l| l == "break;")), "{msl}");
         assert!(arms.iter().all(|a| !a.is_empty()), "{msl}");
+    }
+
+    /// An unstructured reducible DAG (a shared diamond) followed by a straight
+    /// tail, `blocks` basic blocks in all. `emit_region` rejects the diamond, so
+    /// the kernel reaches the reducible fallback and its block cap.
+    fn shared_diamond_kernel(blocks: usize) -> Module {
+        const DIAMOND: usize = 5;
+        assert!(blocks > DIAMOND);
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (one, two) = (m.i32(1), m.i32(2));
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let shared = m.new_block();
+        let merge = m.new_block();
+        let mut tail = Vec::new();
+        for _ in 0..blocks - DIAMOND {
+            tail.push(m.new_block());
+        }
+        let c0 = m.cmp(entry, pred::EQ, one, two);
+        m.terminate(entry, Term::CondBr(c0, left, right));
+        let c1 = m.cmp(left, pred::EQ, one, two);
+        m.terminate(left, Term::CondBr(c1, shared, merge));
+        m.terminate(right, Term::Br(shared));
+        m.terminate(shared, Term::Br(merge));
+        m.terminate(merge, Term::Br(tail[0]));
+        for i in 0..tail.len() - 1 {
+            m.terminate(tail[i], Term::Br(tail[i + 1]));
+        }
+        m.terminate(*tail.last().unwrap(), Term::Ret);
+        m
+    }
+
+    fn emit_shared_diamond(blocks: usize) -> Result<String, &'static str> {
+        let m = shared_diamond_kernel(blocks);
+        emit_compute_msl(
+            &m,
+            &MslRootMap {
+                threads: [64, 1, 1],
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn large_reducible_cfg_falls_back_to_dxil() {
+        assert_eq!(emit_shared_diamond(19), Err("reducible_cfg_too_large"));
+    }
+
+    #[test]
+    fn reducible_cfg_block_cap_boundary() {
+        // These assume MACBOX_MSL_MAX_REDUCIBLE_BLOCKS is unset (default 16).
+        let at_cap = emit_shared_diamond(DEFAULT_MAX_REDUCIBLE_BLOCKS)
+            .expect("a kernel at the block cap stays on Direct MSL");
+        assert!(
+            at_cap.contains("if (_n0 =="),
+            "expected the reducible fallback: {at_cap}"
+        );
+        assert_eq!(
+            emit_shared_diamond(DEFAULT_MAX_REDUCIBLE_BLOCKS + 1),
+            Err("reducible_cfg_too_large")
+        );
     }
 }
