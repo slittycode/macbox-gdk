@@ -2593,39 +2593,75 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
         .unwrap_or_default()
 }
 
-/// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+const HASH_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Four independent lanes let the CPU hash a 32-byte block in parallel.
+struct ContentHash {
+    lanes: [u64; 4],
+    nonzero: u64,
+}
+
+impl ContentHash {
+    fn new() -> Self {
+        Self {
+            lanes: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95],
+            nonzero: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn block(&mut self, words: [u64; 4]) {
+        let [w0, w1, w2, w3] = words;
+        self.nonzero |= w0 | w1 | w2 | w3;
+        self.lanes[0] = (self.lanes[0] ^ w0).wrapping_mul(HASH_PRIME);
+        self.lanes[1] = (self.lanes[1] ^ w1).wrapping_mul(HASH_PRIME);
+        self.lanes[2] = (self.lanes[2] ^ w2).wrapping_mul(HASH_PRIME);
+        self.lanes[3] = (self.lanes[3] ^ w3).wrapping_mul(HASH_PRIME);
+    }
+
+    /// Hash full blocks, returning the remaining 0–31 bytes.
+    fn blocks<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let mut blocks = bytes.chunks_exact(32);
+        for b in &mut blocks {
+            self.block(hash_words(b));
+        }
+        blocks.remainder()
+    }
+
+    /// Finish after full 32-byte blocks, including the remaining 0–31 bytes.
+    fn finish(self, remainder: &[u8]) -> u64 {
+        let [h0, h1, h2, h3] = self.lanes;
+        let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(HASH_PRIME) ^ h2.rotate_left(31)).wrapping_mul(HASH_PRIME) ^ h3.rotate_left(47);
+        let mut nz = self.nonzero;
+        let mut tail = remainder.chunks_exact(8);
+        for c in &mut tail {
+            let w = u64::from_le_bytes(c.try_into().unwrap());
+            nz |= w;
+            h = (h ^ w).wrapping_mul(HASH_PRIME);
+        }
+        for &b in tail.remainder() {
+            nz |= u64::from(b);
+            h = (h ^ u64::from(b)).wrapping_mul(HASH_PRIME);
+        }
+        if nz == 0 { 1 } else { h | 4 }
+    }
+}
+
+#[inline(always)]
+fn hash_words(b: &[u8]) -> [u64; 4] {
+    [
+        u64::from_le_bytes(b[0..8].try_into().unwrap()),
+        u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        u64::from_le_bytes(b[16..24].try_into().unwrap()),
+        u64::from_le_bytes(b[24..32].try_into().unwrap()),
+    ]
+}
+
+/// Fast content hash: `1` if every byte is zero, else a value distinct from 0 and 1.
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut h3 = 0x517c_c1b7_2722_0a95u64;
-    let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
-    }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
-        nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
-    }
-    for &b in tail.remainder() {
-        nz |= u64::from(b);
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
-    }
-    if nz == 0 { 1 } else { h | 4 }
+    let mut state = ContentHash::new();
+    let tail = state.blocks(bytes);
+    state.finish(tail)
 }
 
 /// Computes [`hash_bytes`] over `sub_bytes` and simultaneously hashes each
@@ -2649,75 +2685,21 @@ fn hash_sub_and_pages(sub_bytes: &[u8], rel_pages: &[(usize, usize, usize)], pag
         }
         return h;
     }
-    const PRIME: u64 = 0x0100_0000_01b3;
-    const INIT0: u64 = 0xcbf2_9ce4_8422_2325;
-    const INIT1: u64 = 0xaf63_dc4c_8601_ec8c;
-    const INIT2: u64 = 0x9e37_79b9_7f4a_7c15;
-    const INIT3: u64 = 0x517c_c1b7_2722_0a95;
-    let (mut h0, mut h1, mut h2, mut h3, mut nz) = (INIT0, INIT1, INIT2, INIT3, 0u64);
+    let mut state = ContentHash::new();
     let mut pos = 0usize;
     for &(pi, rlo, rhi) in rel_pages {
-        for b in sub_bytes[pos..rlo].chunks_exact(32) {
-            let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-            let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-            nz |= w0 | w1 | w2 | w3;
-            h0 = (h0 ^ w0).wrapping_mul(PRIME);
-            h1 = (h1 ^ w1).wrapping_mul(PRIME);
-            h2 = (h2 ^ w2).wrapping_mul(PRIME);
-            h3 = (h3 ^ w3).wrapping_mul(PRIME);
-        }
-        let (mut p0, mut p1, mut p2, mut p3, mut pnz) = (INIT0, INIT1, INIT2, INIT3, 0u64);
+        state.blocks(&sub_bytes[pos..rlo]);
+        let mut page = ContentHash::new();
         for b in sub_bytes[rlo..rhi].chunks_exact(32) {
-            let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-            let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-            let u = w0 | w1 | w2 | w3;
-            nz |= u;
-            pnz |= u;
-            h0 = (h0 ^ w0).wrapping_mul(PRIME);
-            h1 = (h1 ^ w1).wrapping_mul(PRIME);
-            h2 = (h2 ^ w2).wrapping_mul(PRIME);
-            h3 = (h3 ^ w3).wrapping_mul(PRIME);
-            p0 = (p0 ^ w0).wrapping_mul(PRIME);
-            p1 = (p1 ^ w1).wrapping_mul(PRIME);
-            p2 = (p2 ^ w2).wrapping_mul(PRIME);
-            p3 = (p3 ^ w3).wrapping_mul(PRIME);
+            let words = hash_words(b);
+            state.block(words);
+            page.block(words);
         }
-        let ph = if pnz == 0 {
-            1
-        } else {
-            (((p0 ^ p1.rotate_left(17)).wrapping_mul(PRIME) ^ p2.rotate_left(31)).wrapping_mul(PRIME) ^ p3.rotate_left(47)) | 4
-        };
-        page_out.push((pi, ph));
+        page_out.push((pi, page.finish(&[])));
         pos = rhi;
     }
-    let mut blocks = sub_bytes[pos..].chunks_exact(32);
-    for b in &mut blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
-    }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
-        nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
-    }
-    for &b in tail.remainder() {
-        nz |= u64::from(b);
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
-    }
-    if nz == 0 { 1 } else { h | 4 }
+    let tail = state.blocks(&sub_bytes[pos..]);
+    state.finish(tail)
 }
 
 static VERIFY_FAST: AtomicBool = AtomicBool::new(false);
@@ -4427,6 +4409,23 @@ mod tests {
 
     #[test]
     fn hash_sub_and_pages_matches_separate_hash_bytes_bit_for_bit() {
+        // Fixed synthetic vectors cover block and tail boundaries, and ensure
+        // that changing both hash paths cannot hide a change to the result.
+        for (len, expected) in [
+            (0, 1),
+            (1, 1181537219455954846),
+            (7, 17409497839925262661),
+            (8, 259032320513982878),
+            (31, 6928504508519350508),
+            (32, 8079650815716766143),
+            (33, 9636436505063681838),
+            (64, 7764700951687519692),
+            (65, 10600020780767016599),
+            (1025, 6719236548718197726),
+        ] {
+            let bytes: Vec<u8> = (0..len).map(|i| ((i * 37 + 1) & 255) as u8).collect();
+            assert_eq!(hash_bytes(&bytes), expected, "hash for {len} bytes");
+        }
         let page = crate::watch::PAGE;
         let mut buf = vec![0u8; page * 3 + 77];
         // Leave page 1 all zeros, fill prefix, page 0, page 2, and unaligned tail.
