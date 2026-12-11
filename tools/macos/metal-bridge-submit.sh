@@ -2856,11 +2856,48 @@ static void heap_pool_usage(u64 used[3], u64 size[3])
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+// Memory policy: `MACBOX_METAL_BUDGET_GB` overrides the automatic pressure cap
+// (default `min(70% recommendedMaxWorkingSetSize, 24 GiB)` so 48–64+ GiB Macs
+// prune empty heaps before macOS IOGPU unwire/rewire stalls; `off`/`0` disables).
+static double metal_budget_gb(void)
+{
+    static double cached = -2.0;
+    if (cached == -2.0) {
+        const char *e = getenv("MACBOX_METAL_BUDGET_GB");
+        if (!e || !e[0]) {
+            cached = 0.0;
+        } else if (strcasecmp(e, "off") == 0 || strcmp(e, "0") == 0) {
+            cached = -1.0;
+        } else {
+            char *end = NULL;
+            double v = strtod(e, &end);
+            if (end && end != e && isfinite(v) && v > 0.0) cached = v;
+            else if (end && end != e && v == 0.0) cached = -1.0;
+            else cached = 0.0;
+        }
+    }
+    return cached;
+}
+
+static int metal_over_budget(void)
+{
+    if (!device) return 0;
+    double b = metal_budget_gb();
+    if (b < 0.0) return 0;
+    u64 alloc = (u64)device.currentAllocatedSize;
+    if (b > 0.0) return (double)alloc >= b * 1073741824.0;
+    u64 ws = (u64)device.recommendedMaxWorkingSetSize;
+    if (ws == 0) return 0;
+    u64 cap = (ws * 7) / 10;
+    const u64 max_def = 24ull << 30;
+    if (cap > max_def) cap = max_def;
+    return alloc >= cap;
+}
+
 static void prune_empty_tex_heaps(void)
 {
     u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
-    u64 alloc = device ? (u64)device.currentAllocatedSize : 0;
-    NSUInteger keep_tex = (ws > 0 && (ws <= (14ull << 30) || alloc >= (ws * 7) / 10)) ? 0 : 1;
+    NSUInteger keep_tex = ((ws > 0 && ws <= (14ull << 30)) || metal_over_budget()) ? 0 : 1;
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, keep_tex, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(tex_heaps_small, 0, &res_th_cnt, &res_th_bytes);

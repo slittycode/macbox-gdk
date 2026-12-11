@@ -597,6 +597,72 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     Some(id)
 }
 
+/// Returns the subset of wrap `ids` that are exposed in a GPU page table,
+/// proactively covered, or no longer present in `OWNERS`.
+///
+/// Acquires `OWNERS` once so callers can filter cold wraps before residency
+/// eviction or unwiring without per-wrap lock traffic. Missing ids are
+/// conservatively included so callers never touch a wrap whose page-table
+/// state is unknown.
+pub(crate) fn exposed_or_covered_ids(ids: &[u32]) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let o = owners();
+    for &id in ids {
+        let keep = match o.ids.get(id as usize).copied().flatten() {
+            Some(n) => n.exposed || n.covered,
+            None => true,
+        };
+        if keep {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Atomically unmaps wrap `id` (`len` bytes at `va`) ONLY if it is still live
+/// and has neither been exposed in a GPU page table nor proactively covered.
+///
+/// Returns `true` if `id` was unmapped (caller must return `id` via
+/// [`free_ids`]), or `false` if it was missing, exposed, or covered (leaving
+/// `OWNERS` unchanged). Eliminates any TOCTOU window against concurrent
+/// `learn_missed_pages` / `name_holding` calls.
+pub(crate) fn unmap_if_unexposed(
+    id: u32,
+    va: u64,
+    len: u64,
+    best: impl Fn(u64, u64) -> Option<(u32, u32)>,
+) -> bool {
+    let mut o = owners();
+    let Some(was) = o.ids.get(id as usize).copied().flatten() else {
+        return false;
+    };
+    if was.exposed || was.covered {
+        return false;
+    }
+    for (page, _) in pages(va, len) {
+        let Some(entry) = o.entry(page, false) else { continue };
+        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+            let start = page << PAGE_SHIFT;
+            let next = best(start, start + (1 << PAGE_SHIFT))
+                .filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
+            o.own(entry, next);
+        }
+    }
+    o.ids[id as usize] = None;
+    for t in o.live() {
+        t.pair(id, 0, 0);
+    }
+    if let Some(spans) = o.huge_spans.remove(&id) {
+        for (start, end) in spans {
+            o.cover(start, end - start, -1);
+        }
+    }
+    true
+}
+
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
 /// wraps left: its id and the bytes of the page it holds), else to none,
@@ -853,6 +919,9 @@ pub(crate) fn drain_bitmap() -> u64 {
         crate::watch::notify_written(from, to - from);
     }
     if !missed_pages.is_empty() {
+        for &va in &missed_pages {
+            let _ = super::memory::promote_deferred_at(va);
+        }
         let learned = learn_missed_pages(&missed_pages);
         if learned > 0 {
             tracing::debug!(learned, missed = missed_pages.len(), "Metal pointer-page miss learning covered wraps");
@@ -1230,5 +1299,47 @@ mod tests {
             assert!(!is_page_covered(addr), "COVERED bit still set at {addr:#x}");
             assert!(!o.covered_at(addr), "owners still covered at {addr:#x}");
         }
+    }
+
+    #[test]
+    fn exposed_or_covered_ids_and_unmap_if_unexposed_protect_exposed_wraps() {
+        let va_low = 0x2100_0000u64;
+        let va_small_high = 0x8a_0000_0000u64;
+        let va_proactive = 0x8b_0000_0000u64;
+        let va_exposed = 0x8a_0100_0000u64;
+        let small_len = 0x2_0000u64;
+        let big_len = 8u64 << 20;
+
+        let id_low = added(va_low, small_len, 0x45_0000_0000).expect("low wrap");
+        let id_small_high = added(va_small_high, small_len, 0x45_1000_0000).expect("small high wrap");
+        let id_proactive = added(va_proactive, big_len, 0x46_0000_0000).expect("proactive wrap");
+        let id_exposed = added(va_exposed, small_len, 0x45_2000_0000).expect("exposed wrap");
+        let id_missing = IDS - 1;
+
+        assert_eq!(learn_missed_pages(&[va_exposed]), 1);
+
+        let set = exposed_or_covered_ids(&[id_low, id_small_high, id_proactive, id_exposed, id_missing]);
+        assert!(!set.contains(&id_low), "plain low-VA wrap must not be marked exposed/covered");
+        assert!(!set.contains(&id_small_high), "small high-VA wrap (< MIN_PROACTIVE_WRAP) must not be marked exposed/covered");
+        assert!(set.contains(&id_proactive), "proactively covered >= 4 MiB high-VA wrap must be protected");
+        assert!(set.contains(&id_exposed), "explicitly exposed wrap must be protected");
+        assert!(set.contains(&id_missing), "missing/unknown id must be conservatively protected");
+
+        // `unmap_if_unexposed` must refuse exposed and proactively covered wraps.
+        assert!(!unmap_if_unexposed(id_exposed, va_exposed, small_len, |_, _| None));
+        assert!(!unmap_if_unexposed(id_proactive, va_proactive, big_len, |_, _| None));
+        assert!(!unmap_if_unexposed(id_missing, va_low, small_len, |_, _| None));
+
+        // Plain unexposed wraps unmap cleanly in one atomic step.
+        assert!(unmap_if_unexposed(id_low, va_low, small_len, |_, _| None));
+        assert!(unmap_if_unexposed(id_small_high, va_small_high, small_len, |_, _| None));
+        free_ids(&[id_low, id_small_high]);
+
+        // Clean up the remaining test wraps.
+        let (live_e, exp_e) = unmap(id_exposed, va_exposed, small_len, |_, _| None);
+        let (live_p, exp_p) = unmap(id_proactive, va_proactive, big_len, |_, _| None);
+        assert!(live_e && exp_e);
+        assert!(live_p && exp_p);
+        free_ids(&[id_exposed, id_proactive]);
     }
 }

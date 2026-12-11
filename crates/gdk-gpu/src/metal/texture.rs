@@ -287,20 +287,72 @@ static TOTAL_TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// True when wrapped title memory plus cached textures approach the host GPU's
 /// recommended working set (`>= 45%` on `<= 12 GiB` working sets / 16-18 GiB
-/// Macs, `>= 58%` on larger hosts), triggering frequent unused-texture eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetEnv {
+    Unset,
+    Disabled,
+    Bytes(u64),
+}
+
+/// Default upper cap on the automatic memory-pressure threshold (24 GiB) so
+/// 48–64+ GiB Macs engage eviction before macOS IOGPU unwire/rewire stalls
+/// kick in around ~26–30 GiB resident.
+const DEFAULT_MAX_PRESSURE_BYTES: u64 = 24 << 30;
+
+fn parse_budget_env(raw: Option<&str>) -> BudgetEnv {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BudgetEnv::Unset;
+    };
+    if s.eq_ignore_ascii_case("off") || s == "0" {
+        return BudgetEnv::Disabled;
+    }
+    match s.parse::<f64>() {
+        Ok(gb) if gb.is_finite() && gb > 0.0 => BudgetEnv::Bytes((gb * 1073741824.0) as u64),
+        Ok(0.0) => BudgetEnv::Disabled,
+        _ => BudgetEnv::Unset,
+    }
+}
+
+fn budget_env() -> BudgetEnv {
+    static CACHE: OnceLock<BudgetEnv> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let val = std::env::var("MACBOX_METAL_BUDGET_GB").ok();
+        parse_budget_env(val.as_deref())
+    })
+}
+
+fn pressure_threshold_bytes(ws: u64, env: BudgetEnv) -> Option<u64> {
+    match env {
+        BudgetEnv::Disabled => None,
+        BudgetEnv::Bytes(b) => Some(b),
+        BudgetEnv::Unset => {
+            if ws == 0 {
+                None
+            } else {
+                Some((ws.saturating_mul(7) / 10).min(DEFAULT_MAX_PRESSURE_BYTES))
+            }
+        }
+    }
+}
+
+/// True when real Metal device allocations reach the configured memory budget
+/// (`MACBOX_METAL_BUDGET_GB`, or `min(70% working_set, 24 GiB)` when unset;
+/// `off`/`0` disables). Falls back to wrapped + cached textures when
+/// `currentAllocatedSize` is unavailable.
 pub(crate) fn under_memory_pressure() -> bool {
     let ws = super::working_set();
-    if ws == 0 {
+    let Some(limit) = pressure_threshold_bytes(ws, budget_env()) else {
         return false;
+    };
+    let alloc = super::metal().map_or(0, |m| m.current_allocated_bytes());
+    if alloc > 0 {
+        return alloc >= limit;
     }
     let (wrapped, ..) = super::memory::counts();
     let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
     let pct = if ws <= (12 << 30) { 45 } else { 58 };
-    if wrapped.saturating_add(tex) >= ws.saturating_mul(pct) / 100 {
-        return true;
-    }
-    let alloc = super::metal().map_or(0, |m| m.current_allocated_bytes());
-    alloc >= ws.saturating_mul(7) / 10
+    let fallback_limit = if ws > 0 { limit.min(ws.saturating_mul(pct) / 100) } else { limit };
+    wrapped.saturating_add(tex) >= fallback_limit
 }
 
 /// A render target as `evict_unused` sees it in its pass over the textures.
@@ -463,11 +515,16 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
-        let pressure_pct = if mid_mem { 45 } else { 50 };
         let alloc_b = super::metal().map_or(0, |m| m.current_allocated_bytes());
-        let real_pressure = ws > 0 && alloc_b >= ws.saturating_mul(7) / 10;
-        let pressure = real_pressure
-            || (ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(pressure_pct) / 100);
+        let pressure = match pressure_threshold_bytes(ws, budget_env()) {
+            None => false,
+            Some(limit) if alloc_b > 0 => alloc_b >= limit,
+            Some(limit) => {
+                let pressure_pct = if mid_mem { 45 } else { 50 };
+                let fallback_limit = if ws > 0 { limit.min(ws.saturating_mul(pressure_pct) / 100) } else { limit };
+                wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= fallback_limit
+            }
+        };
         if low_mem || pressure {
             let drained: Vec<Arc<MetalTexture>> = {
                 let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4045,5 +4102,35 @@ mod tests {
         base.mip_levels = 1;
         base.flags = RENDER_TARGET | UNORDERED;
         assert_eq!(usage_for_with(&base, true), 1 | 2 | 4 | 0x10);
+    }
+
+    #[test]
+    fn parse_budget_env_handles_unset_disabled_and_gib() {
+        assert_eq!(parse_budget_env(None), BudgetEnv::Unset);
+        assert_eq!(parse_budget_env(Some("")), BudgetEnv::Unset);
+        assert_eq!(parse_budget_env(Some("   ")), BudgetEnv::Unset);
+        assert_eq!(parse_budget_env(Some("off")), BudgetEnv::Disabled);
+        assert_eq!(parse_budget_env(Some("OFF")), BudgetEnv::Disabled);
+        assert_eq!(parse_budget_env(Some("0")), BudgetEnv::Disabled);
+        assert_eq!(parse_budget_env(Some("0.0")), BudgetEnv::Disabled);
+        assert_eq!(parse_budget_env(Some("20")), BudgetEnv::Bytes(20 << 30));
+        assert_eq!(parse_budget_env(Some("22.5")), BudgetEnv::Bytes((22.5 * 1073741824.0) as u64));
+        assert_eq!(parse_budget_env(Some("bogus")), BudgetEnv::Unset);
+        assert_eq!(parse_budget_env(Some("-5")), BudgetEnv::Unset);
+    }
+
+    #[test]
+    fn pressure_threshold_bytes_caps_high_ram_and_honors_override() {
+        // 16 / 24 / 32 GiB working sets stay at 70%.
+        assert_eq!(pressure_threshold_bytes(16 << 30, BudgetEnv::Unset), Some((16u64 << 30) * 7 / 10));
+        assert_eq!(pressure_threshold_bytes(24 << 30, BudgetEnv::Unset), Some((24u64 << 30) * 7 / 10));
+        // 36 GiB (48 GiB Mac) and 52 GiB (64 GiB Mac) cap at 24 GiB.
+        assert_eq!(pressure_threshold_bytes(36 << 30, BudgetEnv::Unset), Some(24 << 30));
+        assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Unset), Some(24 << 30));
+        // Zero working set with unset budget returns None, but explicit override still applies.
+        assert_eq!(pressure_threshold_bytes(0, BudgetEnv::Unset), None);
+        assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Bytes(20 << 30)), Some(20 << 30));
+        assert_eq!(pressure_threshold_bytes(0, BudgetEnv::Bytes(18 << 30)), Some(18 << 30));
+        assert_eq!(pressure_threshold_bytes(52 << 30, BudgetEnv::Disabled), None);
     }
 }
