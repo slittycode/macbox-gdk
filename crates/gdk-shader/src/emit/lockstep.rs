@@ -331,6 +331,147 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     None
 }
 
+/// Scalar values whose lane and memory dependencies affect branch safety.
+struct BranchScalars<'a> {
+    per_lane: &'a Set<Value>,
+    phi_unsafe: &'a Set<Value>,
+    memory: &'a Set<Value>,
+}
+
+/// Classify branches shared by whole-wave and paired lowering.
+fn classify_branches(
+    p: &ir::Program,
+    st: &Structured,
+    reachable: &[bool],
+    defs: &Map<Value, (usize, usize)>,
+    scalars: BranchScalars<'_>,
+    threads: u32,
+) -> Option<Map<usize, GroupBranch>> {
+    let BranchScalars {
+        per_lane: per_lane_scalar,
+        phi_unsafe,
+        memory: mem_scalar,
+    } = scalars;
+    let mut branches = Map::default();
+    for (b, &reaches) in reachable.iter().enumerate() {
+        if !reaches {
+            continue;
+        }
+        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            continue;
+        };
+        let last = p.blocks[b].insts.last()?;
+        let LaneExit::Branch { when, .. } = st.exits[b] else {
+            return None;
+        };
+        let cond = match last.name() {
+            "s_cbranch_execz" => {
+                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
+                let &exec = st.masks.get(&exec_val)?;
+                if exec == Bool::FALSE {
+                    GroupCond::Const(true)
+                } else if exec == Bool::TRUE {
+                    GroupCond::Const(false)
+                } else {
+                    GroupCond::NoneTrue(exec)
+                }
+            }
+            "s_cbranch_execnz" => {
+                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
+                let &exec = st.masks.get(&exec_val)?;
+                if exec == Bool::TRUE {
+                    GroupCond::Const(true)
+                } else if exec == Bool::FALSE {
+                    GroupCond::Const(false)
+                } else {
+                    GroupCond::AnyTrueUnmasked(exec)
+                }
+            }
+            name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let vcc_val = last.read(Reg::S(VCC))?;
+                let &vcc = st.masks.get(&vcc_val).or_else(|| st.other.get(&vcc_val))?;
+                let nz = name == "s_cbranch_vccnz";
+                if vcc == Bool::FALSE {
+                    GroupCond::Const(!nz)
+                } else if vcc == Bool::TRUE {
+                    GroupCond::Const(nz)
+                } else if nz {
+                    GroupCond::AnyTrueUnmasked(vcc)
+                } else {
+                    GroupCond::NoneTrue(vcc)
+                }
+            }
+            name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                if when == Bool::TRUE || when == Bool::FALSE {
+                    continue;
+                }
+                let scc = last.read(Reg::Scc)?;
+                let support = st.bools.support(when);
+                if support.as_slice() == [Atom::Uniform(scc)] {
+                    // Uniform scalar SCC: synchronize via lane 0 whenever the
+                    // value depends on a memory/LDS load or atomic so the two
+                    // host waves cannot observe concurrent writes differently.
+                    let unsafe_scc = if defs.contains_key(&scc) {
+                        per_lane_scalar.contains(&scc)
+                    } else {
+                        phi_unsafe.contains(&scc)
+                    };
+                    if unsafe_scc {
+                        return None;
+                    }
+                    if mem_scalar.contains(&scc) {
+                        GroupCond::LaneZero(when)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    // Mask-op SCC tracked in `structure`'s `scc_lane`.
+                    let &(db, di) = defs.get(&scc)?;
+                    let def_name = p.blocks[db].insts[di].name();
+                    // Ops that can set bits in non-dispatched lanes (`threads..64`)
+                    // only match the console when all 64 lanes are dispatched.
+                    if !threads.is_multiple_of(64)
+                        && matches!(
+                            def_name,
+                            "s_cmp_eq_u64"
+                                | "s_not_b64"
+                                | "s_nor_b64"
+                                | "s_nand_b64"
+                                | "s_xnor_b64"
+                                | "s_orn2_b64"
+                        )
+                    {
+                        return None;
+                    }
+                    let is_eq64 = def_name == "s_cmp_eq_u64";
+                    let is_scc1 = name == "s_cbranch_scc1";
+                    // For `s_cmp_eq_u64`, `scc_lane = !(a ^ c)` and SCC=1 iff ALL
+                    // lanes hold `scc_lane`. For all other mask ops, SCC=1 iff ANY
+                    // lane holds `scc_lane`. `structure` negates `scc_lane` for
+                    // `s_cbranch_scc0`.
+                    if is_eq64 == is_scc1 {
+                        GroupCond::AllTrue(when)
+                    } else {
+                        GroupCond::AnyTrueUnmasked(when)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        branches.insert(
+            b,
+            GroupBranch {
+                exec: Bool::TRUE,
+                cond,
+                stay: taken,
+                exit: not_taken,
+            },
+        );
+    }
+
+    Some(branches)
+}
+
 /// Whole-program lockstep lowering for a compute shader whose entire thread
 /// group is one console wave64 (`32 < threads <= 64`, i.e., two 32-lane host
 /// waves).
@@ -514,121 +655,18 @@ fn one_wave_exact(
     };
 
     // Classify every reachable branch block.
-    for (b, &reaches) in reachable.iter().enumerate() {
-        if !reaches {
-            continue;
-        }
-        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-            continue;
-        };
-        let last = p.blocks[b].insts.last()?;
-        let LaneExit::Branch { when, .. } = st.exits[b] else {
-            return None;
-        };
-        let cond = match last.name() {
-            "s_cbranch_execz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::FALSE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::TRUE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::NoneTrue(exec)
-                }
-            }
-            "s_cbranch_execnz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::TRUE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::FALSE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::AnyTrueUnmasked(exec)
-                }
-            }
-            name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc_val = last.read(Reg::S(VCC))?;
-                let &vcc = st.masks.get(&vcc_val).or_else(|| st.other.get(&vcc_val))?;
-                let nz = name == "s_cbranch_vccnz";
-                if vcc == Bool::FALSE {
-                    GroupCond::Const(!nz)
-                } else if vcc == Bool::TRUE {
-                    GroupCond::Const(nz)
-                } else if nz {
-                    GroupCond::AnyTrueUnmasked(vcc)
-                } else {
-                    GroupCond::NoneTrue(vcc)
-                }
-            }
-            name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                if when == Bool::TRUE || when == Bool::FALSE {
-                    continue;
-                }
-                let scc = last.read(Reg::Scc)?;
-                let support = st.bools.support(when);
-                if support.as_slice() == [Atom::Uniform(scc)] {
-                    // Uniform scalar SCC: synchronize via lane 0 whenever the
-                    // value depends on a memory/LDS load or atomic so the two
-                    // host waves cannot observe concurrent writes differently.
-                    let unsafe_scc = if defs.contains_key(&scc) {
-                        per_lane_scalar.contains(&scc)
-                    } else {
-                        phi_unsafe.contains(&scc)
-                    };
-                    if unsafe_scc {
-                        return None;
-                    }
-                    if mem_scalar.contains(&scc) {
-                        GroupCond::LaneZero(when)
-                    } else {
-                        continue;
-                    }
-                } else {
-                    // Mask-op SCC tracked in `structure`'s `scc_lane`.
-                    let &(db, di) = defs.get(&scc)?;
-                    let def_name = p.blocks[db].insts[di].name();
-                    // Ops that can set bits in non-dispatched lanes (`threads..64`)
-                    // only match the console when all 64 lanes are dispatched.
-                    if !threads.is_multiple_of(64)
-                        && matches!(
-                            def_name,
-                            "s_cmp_eq_u64"
-                                | "s_not_b64"
-                                | "s_nor_b64"
-                                | "s_nand_b64"
-                                | "s_xnor_b64"
-                                | "s_orn2_b64"
-                        )
-                    {
-                        return None;
-                    }
-                    let is_eq64 = def_name == "s_cmp_eq_u64";
-                    let is_scc1 = name == "s_cbranch_scc1";
-                    // For `s_cmp_eq_u64`, `scc_lane = !(a ^ c)` and SCC=1 iff ALL
-                    // lanes hold `scc_lane`. For all other mask ops, SCC=1 iff ANY
-                    // lane holds `scc_lane`. `structure` negates `scc_lane` for
-                    // `s_cbranch_scc0`.
-                    if is_eq64 == is_scc1 {
-                        GroupCond::AllTrue(when)
-                    } else {
-                        GroupCond::AnyTrueUnmasked(when)
-                    }
-                }
-            }
-            _ => return None,
-        };
-        plan.branches.insert(
-            b,
-            GroupBranch {
-                exec: Bool::TRUE,
-                cond,
-                stay: taken,
-                exit: not_taken,
-            },
-        );
-    }
+    plan.branches = classify_branches(
+        p,
+        &st,
+        &reachable,
+        &defs,
+        BranchScalars {
+            per_lane: &per_lane_scalar,
+            phi_unsafe: &phi_unsafe,
+            memory: &mem_scalar,
+        },
+        threads,
+    )?;
 
     // Order intra-wave LDS across the two 32-lane host waves: placing a group
     // barrier before and after every LDS write/atomic orders every RAW, WAR
@@ -859,111 +897,18 @@ fn paired_exact(
         padded_only: !threads.is_multiple_of(64) && !input.p.thread_counts,
     };
 
-    for (b, &reaches) in reachable.iter().enumerate() {
-        if !reaches {
-            continue;
-        }
-        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-            continue;
-        };
-        let last = p.blocks[b].insts.last()?;
-        let LaneExit::Branch { when, .. } = st.exits[b] else {
-            return None;
-        };
-        let cond = match last.name() {
-            "s_cbranch_execz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::FALSE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::TRUE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::NoneTrue(exec)
-                }
-            }
-            "s_cbranch_execnz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::TRUE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::FALSE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::AnyTrueUnmasked(exec)
-                }
-            }
-            name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc_val = last.read(Reg::S(VCC))?;
-                let &vcc = st.masks.get(&vcc_val).or_else(|| st.other.get(&vcc_val))?;
-                let nz = name == "s_cbranch_vccnz";
-                if vcc == Bool::FALSE {
-                    GroupCond::Const(!nz)
-                } else if vcc == Bool::TRUE {
-                    GroupCond::Const(nz)
-                } else if nz {
-                    GroupCond::AnyTrueUnmasked(vcc)
-                } else {
-                    GroupCond::NoneTrue(vcc)
-                }
-            }
-            name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                if when == Bool::TRUE || when == Bool::FALSE {
-                    continue;
-                }
-                let scc = last.read(Reg::Scc)?;
-                let support = st.bools.support(when);
-                if support.as_slice() == [Atom::Uniform(scc)] {
-                    let unsafe_scc = if defs.contains_key(&scc) {
-                        per_lane_scalar.contains(&scc)
-                    } else {
-                        phi_unsafe.contains(&scc)
-                    };
-                    if unsafe_scc {
-                        return None;
-                    }
-                    if mem_scalar.contains(&scc) {
-                        GroupCond::LaneZero(when)
-                    } else {
-                        continue;
-                    }
-                } else {
-                    let &(db, di) = defs.get(&scc)?;
-                    let def_name = p.blocks[db].insts[di].name();
-                    if !threads.is_multiple_of(64)
-                        && matches!(
-                            def_name,
-                            "s_cmp_eq_u64"
-                                | "s_not_b64"
-                                | "s_nor_b64"
-                                | "s_nand_b64"
-                                | "s_xnor_b64"
-                                | "s_orn2_b64"
-                        )
-                    {
-                        return None;
-                    }
-                    let is_eq64 = def_name == "s_cmp_eq_u64";
-                    let is_scc1 = name == "s_cbranch_scc1";
-                    if is_eq64 == is_scc1 {
-                        GroupCond::AllTrue(when)
-                    } else {
-                        GroupCond::AnyTrueUnmasked(when)
-                    }
-                }
-            }
-            _ => return None,
-        };
-        plan.branches.insert(
-            b,
-            GroupBranch {
-                exec: Bool::TRUE,
-                cond,
-                stay: taken,
-                exit: not_taken,
-            },
-        );
-    }
+    plan.branches = classify_branches(
+        p,
+        &st,
+        &reachable,
+        &defs,
+        BranchScalars {
+            per_lane: &per_lane_scalar,
+            phi_unsafe: &phi_unsafe,
+            memory: &mem_scalar,
+        },
+        threads,
+    )?;
 
     let strict = Options {
         halves_local: false,
