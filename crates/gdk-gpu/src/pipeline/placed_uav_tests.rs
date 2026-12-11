@@ -88,6 +88,7 @@ fn store_shader() -> Arc<Shader> {
         })),
         options: None,
         counted: OnceLock::new(),
+        debug_name: None,
     })
 }
 
